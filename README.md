@@ -82,28 +82,82 @@ When Firestore status is enabled, the Home Lab:
 
 ## Remote Home Lab controls
 
-Run these commands from the checker folder using the private laptop status credential. The `checker_status.py` command sends a Firestore mailbox request; it does not open a public port.
+These controls let your laptop send commands to a running **managed Home Lab** without opening a port or logging into the host. They use the private Firestore mailbox in the `checker-status` database.
+
+### How a remote command travels
+
+1. `checker_status.py` uses your private laptop service-account key to write a request to Firestore.
+2. The Home Lab supervisor checks the mailbox about every 15 seconds. Only the managed Home Lab processes commands; a Windows tray checker or `run_local.py` does not take them.
+3. The Home Lab runs the requested action and writes a result to Firestore.
+4. Your laptop waits for that result, prints it, and removes the request. Log downloads use temporary private Firestore chunks that are removed after download or expire.
+
+The command wait can last up to 180 seconds. If there is no reply, the Home Lab may be stopped, still running an older version without that command, or unable to access Firestore; it does not mean the request succeeded.
+
+### Before using the commands
+
+Run them from the checker repository on your laptop. Keep the laptop service-account JSON outside the repository and never share or commit it. Replace the example key path with the path to your authorized laptop key:
 
 ```powershell
-.venv\Scripts\python.exe checker_status.py --key "E:/path/to/laptop-status.json" --version
-.venv\Scripts\python.exe checker_status.py --key "E:/path/to/laptop-status.json" --stats
-.venv\Scripts\python.exe checker_status.py --key "E:/path/to/laptop-status.json" --update
+$key = "E:\path\to\laptop-status.json"
+$python = ".\.venv\Scripts\python.exe"
 ```
 
-Available controls include:
+The key needs Firestore IAM access to the mailbox and command results in `checker-status`. The Home Lab uses its own service-account identity. These are separate credentials; neither command requires your Channel i login or session cookie.
 
-- `--version` — ask for the running runtime and bootstrap versions and update state.
-- `--update` — ask the Home Lab to check GitHub for a checker release immediately.
-- `--interval N` — set the persistent poll interval in seconds (1–3600).
-- `--feed notices=off` (or `placement_company` / `internship_company`) — pause a feed. Use `on` to resume it.
-- `--defaults` — restore five-second polling and enable every feed.
-- `--restart-worker` — restart the feed worker without restarting the Home Lab bootstrap.
-- `--stats` — retrieve feed, push, and update statistics.
-- `--logs recent` or `--logs all` — request a recent or seven-day log export as a ZIP.
+### Ask what version is running
 
-A command is checked by the Home Lab about every 15 seconds. `--update` first queues a check; it is not confirmation that an update finished. Run `--version` or `--stats` again to read progress and any rollback reason. A missing reply usually means the service is stopped, Firestore/IAM is unavailable, or the credential cannot access the mailbox.
+```powershell
+& $python .\checker_status.py --key $key --version
+```
 
-Logs rotate daily and retain about seven days. They record request outcomes and timing, not response bodies, Firebase keys, or authorization headers. Remote log exports are transferred through private Firestore documents and cleaned up after download or expiry.
+The reply shows the runtime release and commit, bootstrap release and commit, recent feed health, and any update state. This is the command to verify whether Home Lab is still on v1.0.10 or has started v1.1.0. If it says there was no reply, check that the managed `run_homelab.py` service is running and that Firestore is reachable.
+
+### Ask it to check for a checker update
+
+```powershell
+& $python .\checker_status.py --key $key --update
+```
+
+This queues an immediate GitHub release check. It does not force-install a release or prove that an update finished. Query `--version` again afterward to see the update state, current versions, or a failure/rollback reason. Otherwise, the supervisor checks for releases hourly.
+
+### Change polling settings
+
+Settings are saved by the Home Lab and survive its restart and checker updates. Normal defaults are a five-second interval with all feeds enabled.
+
+```powershell
+# Change the poll interval (allowed range: 1?3600 seconds)
+& $python .\checker_status.py --key $key --interval 5
+
+# Pause or resume individual feeds
+& $python .\checker_status.py --key $key --feed notices=off
+& $python .\checker_status.py --key $key --feed notices=on
+& $python .\checker_status.py --key $key --feed placement_company=off
+& $python .\checker_status.py --key $key --feed internship_company=off
+
+# Set the interval and multiple feed switches together
+& $python .\checker_status.py --key $key --interval 5 --feed notices=on --feed placement_company=on --feed internship_company=on
+
+# Restore the five-second interval and enable every feed
+& $python .\checker_status.py --key $key --defaults
+```
+
+Feed names are `notices`, `placement_company`, and `internship_company`. Turning a feed off is a manual override; it remains off until turned on or `--defaults` is used. By default, feeds continue to be checked even when nobody is subscribed.
+
+### Inspect activity, restart the worker, or download logs
+
+```powershell
+# View feed and push statistics, current settings, runtime, and update progress
+& $python .\checker_status.py --key $key --stats
+
+# Restart only the polling worker (the bootstrap and supervisor stay up)
+& $python .\checker_status.py --key $key --restart-worker
+
+# Download the latest log tails, or the retained seven-day logs
+& $python .\checker_status.py --key $key --logs recent
+& $python .\checker_status.py --key $key --logs all --output .\checker-logs-7-days.zip
+```
+
+The Home Lab normally checks the mailbox about every 15 seconds. Use `--version` to inspect its version and feed health; use `--stats` for settings, counters, uptime, and update progress; use `--logs` when you need diagnostic detail. Logs rotate and retain about seven days. They record request outcomes and timing, not response bodies, Firebase keys, or authorization headers.
 
 ## How managed updates work
 
