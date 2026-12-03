@@ -1,6 +1,7 @@
 """Send a private administrative request to the managed homelab."""
 import base64
 import json
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import time
 from uuid import uuid4
@@ -9,14 +10,19 @@ from google.cloud.firestore import SERVER_TIMESTAMP
 
 def execute(client, args):
     options = {"timeout": 5, "retry": None}
-    command = {"state": "pending", "requested_at": SERVER_TIMESTAMP}
+    request_id = uuid4().hex
+    command = {"request_id": request_id, "state": "pending", "requested_at": SERVER_TIMESTAMP}
     if args.restart_worker:
+        mailbox_name = "worker"
         command.update(action="restart_worker")
     elif args.logs:
+        mailbox_name = "logs"
         command.update(action="logs", range=args.logs)
     elif args.stats:
+        mailbox_name = "stats"
         command.update(action="stats")
     else:
+        mailbox_name = "settings"
         command.update(action="settings")
         if args.defaults: command["reset"] = True
         if args.interval is not None: command["interval"] = args.interval
@@ -28,27 +34,39 @@ def execute(client, args):
                     raise ValueError("Use --feed notices=on/off, placement_company=on/off or internship_company=on/off")
                 feeds[name] = value == "on"
             command["feeds"] = feeds
-    ref = client.collection("checker_commands").document(uuid4().hex)
+    from checker_status import CONTROL_DOC, mailbox_ref
+    client.document(CONTROL_DOC).set({"layout_version": 1}, merge=True, **options)
+    ref = mailbox_ref(client, mailbox_name)
+    previous = ref.get(**options).to_dict() or {}
+    busy = previous.get("state") in {"pending", "running"}
+    requested = previous.get("requested_at")
+    if busy and requested is not None:
+        busy = isinstance(requested, datetime) and datetime.now(timezone.utc) - requested < timedelta(seconds=180)
+    if busy:
+        raise ValueError(f"The {mailbox_name} mailbox is already busy; retry after its current request finishes")
     ref.set(command, **options)
     print("Request sent. Waiting for the managed homelab...")
     deadline = time.monotonic() + 180
     while time.monotonic() < deadline:
         data = ref.get(**options).to_dict() or {}
+        if data.get("request_id") != request_id:
+            raise ValueError(f"A newer request replaced the {mailbox_name} mailbox request; retry after it finishes")
         if data.get("state") == "complete":
             result = data.get("result", {})
             if args.logs:
                 chunks = []
+                chunk_ref = ref.collection("chunks")
                 for index in range(result["chunks"]):
-                    chunks.append(ref.collection("log_chunks").document(str(index)).get(**options).to_dict()["data"])
-                path = Path(args.output or f"checker-logs-{ref.id}.zip")
+                    chunks.append(chunk_ref.document(f"{index:04d}").get(**options).to_dict()["data"])
+                path = Path(args.output or "checker-logs.zip")
                 path.write_bytes(base64.b64decode("".join(chunks)))
-                # Remove private exports after successful retrieval.
+                # Remove private export chunks after successful retrieval; retain the latest mailbox reply.
                 for index in range(result["chunks"]):
-                    ref.collection("log_chunks").document(str(index)).delete(**options)
+                    chunk_ref.document(f"{index:04d}").delete(**options)
+                ref.update({"downloaded_at": SERVER_TIMESTAMP, "chunks_available": False}, **options)
                 print(f"Saved private log archive: {path.resolve()}")
             else:
                 print(json.dumps(result, indent=2))
-            ref.delete(**options)
             return 0
         if data.get("state") in {"failed", "expired"}:
             raise ValueError(data.get("error", data["state"]))

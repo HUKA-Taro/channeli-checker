@@ -87,11 +87,13 @@ def cleanup_exports(client):
         return
     _next_cleanup = time.monotonic() + 3600
     options = {'timeout': 10, 'retry': None}
-    cutoff = datetime.now(timezone.utc) - timedelta(days=1)
-    for snapshot in client.collection('checker_commands').where('requested_at', '<', cutoff).limit(10).stream(**options):
-        for chunk in snapshot.reference.collection('log_chunks').stream(**options):
-            chunk.reference.delete(**options)
-        snapshot.reference.delete(**options)
+    from checker_status import mailbox_ref
+    chunks = mailbox_ref(client, "logs").collection("chunks")
+    cutoff = datetime.now(timezone.utc)
+    for snapshot in chunks.stream(**options):
+        expires = (snapshot.to_dict() or {}).get("expires_at")
+        if isinstance(expires, datetime) and expires <= cutoff:
+            snapshot.reference.delete(**options)
 
 
 def process_commands(client):
@@ -102,14 +104,29 @@ def process_commands(client):
     from google.cloud.firestore import SERVER_TIMESTAMP
     from google.api_core.exceptions import FailedPrecondition
     options = {"timeout": 5, "retry": None}
-    for snapshot in client.collection("checker_commands").where("state", "==", "pending").limit(10).stream(**options):
-        command = snapshot.to_dict()
+    from checker_status import mailbox_ref
+    for mailbox_name in ("settings", "stats", "worker", "logs"):
+        ref = mailbox_ref(client, mailbox_name)
+        snapshot = ref.get(**options)
+        command = snapshot.to_dict() or {}
+        if command.get("state") != "pending":
+            continue
         requested = command.get("requested_at")
         if not isinstance(requested, datetime) or not 0 <= (snapshot.read_time - requested).total_seconds() <= 120:
-            snapshot.reference.update({"state": "expired"}, **options)
+            try:
+                ref.update(
+                    {"state": "expired"},
+                    option=client.write_option(last_update_time=snapshot.update_time), **options,
+                )
+            except FailedPrecondition:
+                pass
             continue
+        running_write = None
         try:
-            snapshot.reference.update({"state": "running", "started_at": SERVER_TIMESTAMP}, option=client.write_option(last_update_time=snapshot.update_time), **options)
+            running_write = ref.update(
+                {"state": "running", "started_at": SERVER_TIMESTAMP},
+                option=client.write_option(last_update_time=snapshot.update_time), **options,
+            )
             action = command.get("action")
             result = {}
             if action == "settings":
@@ -159,14 +176,28 @@ def process_commands(client):
                         z.writestr(path.name, data)
                 encoded = base64.b64encode(archive.getvalue()).decode("ascii")
                 chunks = [encoded[i:i+400000] for i in range(0, len(encoded), 400000)]
+                chunk_ref = ref.collection("chunks")
+                for old_chunk in chunk_ref.stream(**options):
+                    old_chunk.reference.delete(**options)
                 for i, chunk in enumerate(chunks):
-                    snapshot.reference.collection("log_chunks").document(str(i)).set({"data": chunk, "created_at": SERVER_TIMESTAMP, "expires_at": datetime.now(timezone.utc) + timedelta(days=1)}, **options)
+                    chunk_ref.document(f"{i:04d}").set({"data": chunk, "created_at": SERVER_TIMESTAMP, "expires_at": datetime.now(timezone.utc) + timedelta(days=1)}, **options)
                 result = {"chunks": len(chunks), "format": "zip/base64", "range": mode}
             else:
                 raise ValueError("Unknown command")
-            snapshot.reference.update({"state": "complete", "result": result, "completed_at": SERVER_TIMESTAMP}, **options)
+            completion = {"state": "complete", "result": result, "completed_at": SERVER_TIMESTAMP}
+            if action == "logs":
+                completion["chunks_available"] = True
+            ref.update(completion, option=client.write_option(last_update_time=running_write.update_time), **options)
         except FailedPrecondition:
+            # A newer request replaced this mailbox while the older action was running.
             continue
         except Exception as error:
             logging.warning("Remote command failed (%s)", type(error).__name__)
-            snapshot.reference.update({"state": "failed", "error": str(error) if isinstance(error, ValueError) else type(error).__name__}, **options)
+            if running_write is not None:
+                try:
+                    ref.update(
+                        {"state": "failed", "error": str(error) if isinstance(error, ValueError) else type(error).__name__},
+                        option=client.write_option(last_update_time=running_write.update_time), **options,
+                    )
+                except FailedPrecondition:
+                    continue

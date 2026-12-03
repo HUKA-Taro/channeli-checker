@@ -14,10 +14,19 @@ from google.cloud.firestore import Client, SERVER_TIMESTAMP
 
 
 POLL_SECONDS = 15
+CONTROL_DOC = "checker_status/homelab_control"
+MAILBOXES_SUBCOLLECTION = "mailboxes"
+MAILBOX_DOCUMENTS = {"status", "update", "settings", "stats", "worker", "logs"}
 HOST_TTL = timedelta(seconds=90)
 FEED_NAMES = ("notices", "placement_company", "internship_company")
 TIMEOUT_SECONDS = 40
 RPC_OPTIONS = {"retry": None, "timeout": 5}
+
+
+def mailbox_ref(client, name):
+    if name not in MAILBOX_DOCUMENTS:
+        raise ValueError(f"Unknown checker mailbox: {name}")
+    return client.document(CONTROL_DOC).collection(MAILBOXES_SUBCOLLECTION).document(name)
 
 
 def mailbox(key_path, database):
@@ -26,7 +35,7 @@ def mailbox(key_path, database):
         project=credential.project_id, credentials=credential.get_credential(),
         database=database,
     )
-    return client, client.document("checker_status/homelab")
+    return client, mailbox_ref(client, "status")
 
 
 def publish_heartbeat(client, host_id, feed_state):
@@ -93,6 +102,17 @@ def respond(key_path, database, snapshot, stop, homelab=None):
         logging.warning("Could not initialize status mailbox: %s", type(error).__name__)
         return
     host_id = uuid4().hex
+    if __import__("os").environ.get("CHECKER_MANAGED") == "1":
+        try:
+            client.document(CONTROL_DOC).set({
+                "layout_version": 1,
+                "description": "Home Lab control status and named command mailboxes",
+                "runtime_version": (homelab or ("", ""))[0],
+                "runtime_commit": (homelab or ("", ""))[1],
+                "last_started_at": SERVER_TIMESTAMP,
+            }, **RPC_OPTIONS)
+        except Exception as error:
+            logging.warning("Could not initialize control document: %s", type(error).__name__)
     next_heartbeat = 0
     while not stop.is_set():
         if time.monotonic() >= next_heartbeat:
@@ -120,8 +140,20 @@ def respond(key_path, database, snapshot, stop, homelab=None):
                     }
                     for name in FEED_NAMES
                 }
+                response = {"state": "complete", "responded_at": SERVER_TIMESTAMP, "feeds": feeds}
+                if homelab is not None:
+                    from runtime_control import read_json
+                    runtime = read_json("runtime.json")
+                    response.update({
+                        "version": runtime.get("runtime_version", homelab[0]),
+                        "commit": runtime.get("runtime_commit", homelab[1]),
+                        "bootstrap_version": runtime.get("bootstrap_version", "unknown"),
+                        "bootstrap_commit": runtime.get("bootstrap_commit", "unknown"),
+                        "update_status": read_json("update-status.json"),
+                        "managed": __import__("os").environ.get("CHECKER_MANAGED") == "1",
+                    })
                 ref.update(
-                    {"responded_at": SERVER_TIMESTAMP, "feeds": feeds},
+                    response,
                     option=client.write_option(last_update_time=request.update_time),
                     **RPC_OPTIONS,
                 )
@@ -131,24 +163,25 @@ def respond(key_path, database, snapshot, stop, homelab=None):
         except Exception as error:
             logging.warning("Status mailbox unavailable: %s", type(error).__name__)
         if homelab is not None:
-            respond_to_version(client, *homelab)
+            respond_to_update(client, *homelab)
         stop.wait(POLL_SECONDS)
 
 
-def respond_to_version(client, version, commit):
-    ref = client.document("checker_status/homelab_control")
+def respond_to_update(client, version, commit):
+    ref = mailbox_ref(client, "update")
     try:
         request = ref.get(**RPC_OPTIONS)
         ping = request.to_dict() or {}
         requested = ping.get("requested_at")
         if (not ping.get("request_id") or ping.get("responded_at")
-                or ping.get("action") not in {"version", "update"}
+                or ping.get("action") != "update"
                 or not isinstance(requested, datetime)
                 or not timedelta(0) <= request.read_time - requested < timedelta(minutes=1)):
             return
         from runtime_control import RUNTIME, read_json
         runtime = read_json("runtime.json")
         fields = {
+            "state": "complete",
             "responded_at": SERVER_TIMESTAMP,
             "version": runtime.get("runtime_version", version),
             "commit": runtime.get("runtime_commit", commit),
@@ -211,18 +244,26 @@ def main():
         if args.interval is not None or args.stats or args.logs or args.feed or args.restart_worker or args.defaults:
             from remote_commands import execute
             return execute(client, args)
-        if args.version or args.update:
-            ref = client.document("checker_status/homelab_control")
+        ref = mailbox_ref(client, "update" if args.update else "status")
+        existing = ref.get(**RPC_OPTIONS)
+        current = existing.to_dict() or {}
+        requested = current.get("requested_at")
+        busy = current.get("state") in {"pending", "running"}
+        if busy and isinstance(requested, datetime):
+            busy = datetime.now(timezone.utc) - requested < timedelta(seconds=90)
+        if busy:
+            mailbox_name = "update" if args.update else "status"
+            parser.exit(1, f"The {mailbox_name} mailbox is busy with request {current.get('request_id', 'unknown')}. Retry after it finishes.\n")
         request_id = uuid4().hex
         start = time.monotonic()
         requested_action = "update" if args.update else "version" if args.version else "status"
         ref.set({"request_id": request_id, "requested_at": SERVER_TIMESTAMP,
-                 "action": requested_action},
+                 "action": requested_action, "state": "pending"},
                 **RPC_OPTIONS)
         while time.monotonic() - start < TIMEOUT_SECONDS:
             reply = ref.get(**RPC_OPTIONS).to_dict() or {}
             if reply.get("request_id") != request_id:
-                parser.exit(1, "Another ping replaced this request. Try again.\n")
+                parser.exit(1, "A newer request replaced this mailbox request. Retry when it finishes.\n")
             if reply.get("responded_at"):
                 elapsed = time.monotonic() - start
                 print(f"Checker replied in {elapsed:.1f}s (includes waiting for its mailbox check).")

@@ -63,16 +63,18 @@ The three feeds are independently configurable. The default is all enabled. A re
 
 ## Firestore and Firebase
 
-The checker uses the same Firebase project as the apps for FCM. The Linux Home Lab can also use the existing Firestore database named `checker-status` to publish a public heartbeat, update app minimum-version policies, and read private administrative mailbox commands. Those status functions are separate from feed polling: temporary Firestore trouble does not stop the feed worker.
+The checker uses the same Firebase project as the apps for FCM. The Linux Home Lab can also use the existing Firestore database named `checker-status` to publish a public heartbeat, update app minimum-version policies, and read private administrative mailbox commands. Checker health and remote-control records are grouped under the `checker_status` collection; the apps continue to read the existing `checker_status/public` document. Those status functions are separate from feed polling: temporary Firestore trouble does not stop the feed worker.
+
+The four top-level Firestore collections are `app_versions`, `noticeboard_devices`, `placement_devices`, and `checker_status`. Within `checker_status`, `hosts` and `public` are stable documents, while `homelab_control` groups the named command mailboxes and their temporary log chunks.
 
 The existing setup needs:
 
 1. The `checker-status` Firestore database.
-2. The rules in `firestore.status.rules`, selected by `firebase.status.config`.
+2. The rules in `firestore.status.rules`, selected by `firebase.status.config`; the app-facing `checker_status/public` path remains unchanged.
 3. The Home Lab service account with Firestore access and Firebase Cloud Messaging permission.
-4. A private laptop status credential with permission to read and write the command documents, if you want to use `checker_status.py` remotely.
+4. A private laptop status credential with permission to read and write remote command documents, if you want to use `checker_status.py` remotely. Named mailboxes are nested under `checker_status/homelab_control/mailboxes/`; the parent document records the mailbox schema version. Log chunks are under `checker_status/homelab_control/mailboxes/logs/chunks/0000`, `0001`, and so on.
 
-The checker uses the Firebase Admin SDK for these operations. Admin SDK calls use Google Cloud IAM and bypass Firestore Security Rules. The installed mobile apps use the Firestore rules for their own allowed reads and writes. For the existing `checker-status` database and service-account configuration, this checker update adds no new Firebase collections, database, or rules deployment. If the service account, database, or app rules have changed, verify them separately in Firebase Console or Google Cloud Console.
+The checker uses the Firebase Admin SDK for these operations. Admin SDK calls use Google Cloud IAM and bypass Firestore Security Rules. The installed mobile apps use Firestore rules for their allowed reads and writes. The Home Lab control structure is grouped under `checker_status`: `hosts` tracks active checkers, `public` remains the app-readable health document, and `homelab_control` contains the named mailboxes. No app rebuild or Firestore Rules deployment is needed. The Home Lab and laptop identities need IAM access to read and write mailbox documents and to read, create, and delete temporary log chunks. Existing top-level `checker_commands` records from an older checker are not used by the named-mailbox version and can be removed after confirming no old request is still needed.
 
 When Firestore status is enabled, the Home Lab:
 
@@ -87,9 +89,9 @@ These controls let your laptop send commands to a running **managed Home Lab** w
 ### How a remote command travels
 
 1. `checker_status.py` uses your private laptop service-account key to write a request to Firestore.
-2. The Home Lab supervisor checks the mailbox about every 15 seconds. Only the managed Home Lab processes commands; a Windows tray checker or `run_local.py` does not take them.
-3. The Home Lab runs the requested action and writes a result to Firestore.
-4. Your laptop waits for that result, prints it, and removes the request. Log downloads use temporary private Firestore chunks that are removed after download or expire.
+2. The Home Lab checks its named mailboxes about every 15 seconds. Only the managed Home Lab processes control requests; a Windows tray checker or `run_local.py` does not take them.
+3. The Home Lab runs the requested action and writes the reply into that mailbox document.
+4. Your laptop waits for the matching `request_id`, prints the reply, and leaves the latest request/reply visible in the named mailbox. The ID is a field used for every request, not a random document name. Log downloads use numbered temporary Firestore chunks that are removed after download or expire.
 
 The command wait can last up to 180 seconds. If there is no reply, the Home Lab may be stopped, still running an older version without that command, or unable to access Firestore; it does not mean the request succeeded.
 
@@ -102,7 +104,7 @@ $key = "E:\path\to\laptop-status.json"
 $python = ".\.venv\Scripts\python.exe"
 ```
 
-The key needs Firestore IAM access to the mailbox and command results in `checker-status`. The Home Lab uses its own service-account identity. These are separate credentials; neither command requires your Channel i login or session cookie.
+The key needs Firestore IAM access to the named mailbox documents and log chunks in `checker-status`. The Home Lab uses its own service-account identity. These are separate credentials; neither command requires your Channel i login or session cookie.
 
 ### Ask what version is running
 
@@ -202,7 +204,7 @@ The checker reads the release tag and build number from GitHub. It advances the 
 | `bootstrap_updater.py` | Transactional handoff when bootstrap code changes. |
 | `run_local.py` and `poller.py` | Polling worker and feed-change detection. |
 | `runtime_control.py` and `remote_commands.py` | Local settings, statistics, logs, and remote command processing. |
-| `checker_status.py` and `app_versions.py` | Firestore heartbeat/mailbox CLI and app release policies. |
+| `checker_status.py` and `app_versions.py` | Firestore heartbeat, named remote mailboxes, and app release policies. |
 | `checker_tray.py`, `Start Checker.cmd` | Windows tray app and launcher. |
 | `firestore.status.rules`, `firebase.status.config` | Firestore rules and database selection. |
 | `tests/` | Local unit tests for polling, settings, updates, and rollback. |
