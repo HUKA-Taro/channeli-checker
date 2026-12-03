@@ -38,6 +38,10 @@ def execute(client, args):
     client.document(CONTROL_DOC).set({"layout_version": 1}, merge=True, **options)
     ref = mailbox_ref(client, mailbox_name)
     previous = ref.get(**options).to_dict() or {}
+    if mailbox_name == "logs":
+        prior_result = previous.get("result", {})
+        command["previous_chunks"] = int(prior_result.get("chunks", 0)) if isinstance(prior_result, dict) else 0
+        command["chunks_available"] = False
     busy = previous.get("state") in {"pending", "running"}
     requested = previous.get("requested_at")
     if busy and requested is not None:
@@ -60,9 +64,11 @@ def execute(client, args):
                     chunks.append(chunk_ref.document(f"{index:04d}").get(**options).to_dict()["data"])
                 path = Path(args.output or "checker-logs.zip")
                 path.write_bytes(base64.b64decode("".join(chunks)))
-                # Remove private export chunks after successful retrieval; retain the latest mailbox reply.
+                # Clear the private export payload after download; keep the named mailbox history visible.
                 for index in range(result["chunks"]):
-                    chunk_ref.document(f"{index:04d}").delete(**options)
+                    chunk_ref.document(f"{index:04d}").set(
+                        {"data": "", "cleared_at": SERVER_TIMESTAMP}, merge=True, **options,
+                    )
                 ref.update({"downloaded_at": SERVER_TIMESTAMP, "chunks_available": False}, **options)
                 print(f"Saved private log archive: {path.resolve()}")
             else:

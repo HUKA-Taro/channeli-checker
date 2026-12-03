@@ -87,13 +87,23 @@ def cleanup_exports(client):
         return
     _next_cleanup = time.monotonic() + 3600
     options = {'timeout': 10, 'retry': None}
+    from google.cloud.firestore import SERVER_TIMESTAMP
     from checker_status import mailbox_ref
-    chunks = mailbox_ref(client, "logs").collection("chunks")
-    cutoff = datetime.now(timezone.utc)
-    for snapshot in chunks.stream(**options):
-        expires = (snapshot.to_dict() or {}).get("expires_at")
-        if isinstance(expires, datetime) and expires <= cutoff:
-            snapshot.reference.delete(**options)
+    ref = mailbox_ref(client, "logs")
+    data = ref.get(**options).to_dict() or {}
+    result = data.get("result", {})
+    completed = data.get("completed_at")
+    count = int(result.get("chunks", 0)) if isinstance(result, dict) else 0
+    if (data.get("state") != "complete" or not data.get("chunks_available")
+            or not isinstance(completed, datetime)
+            or completed > datetime.now(timezone.utc) - timedelta(days=1)):
+        return
+    chunks = ref.collection("chunks")
+    for index in range(count):
+        chunks.document(f"{index:04d}").set(
+            {"data": "", "expired_at": SERVER_TIMESTAMP}, merge=True, **options,
+        )
+    ref.update({"chunks_available": False, "export_expired_at": SERVER_TIMESTAMP}, **options)
 
 
 def process_commands(client):
@@ -177,8 +187,11 @@ def process_commands(client):
                 encoded = base64.b64encode(archive.getvalue()).decode("ascii")
                 chunks = [encoded[i:i+400000] for i in range(0, len(encoded), 400000)]
                 chunk_ref = ref.collection("chunks")
-                for old_chunk in chunk_ref.stream(**options):
-                    old_chunk.reference.delete(**options)
+                for i in range(int(command.get("previous_chunks", 0))):
+                    if i >= len(chunks):
+                        chunk_ref.document(f"{i:04d}").set(
+                            {"data": "", "cleared_at": SERVER_TIMESTAMP}, merge=True, **options,
+                        )
                 for i, chunk in enumerate(chunks):
                     chunk_ref.document(f"{i:04d}").set({"data": chunk, "created_at": SERVER_TIMESTAMP, "expires_at": datetime.now(timezone.utc) + timedelta(days=1)}, **options)
                 result = {"chunks": len(chunks), "format": "zip/base64", "range": mode}
