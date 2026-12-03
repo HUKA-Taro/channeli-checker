@@ -15,7 +15,7 @@ from google.cloud.firestore import Client, SERVER_TIMESTAMP
 
 POLL_SECONDS = 15
 HOST_TTL = timedelta(seconds=90)
-FEED_NAMES = ("notices", "placement_company")
+FEED_NAMES = ("notices", "placement_company", "internship_company")
 TIMEOUT_SECONDS = 40
 RPC_OPTIONS = {"retry": None, "timeout": 5}
 
@@ -110,8 +110,10 @@ def respond(key_path, database, snapshot, stop, homelab=None):
                     and isinstance(requested, datetime)
                     and datetime.now(timezone.utc) - requested < timedelta(minutes=1)):
                 state = json.loads(snapshot.data or b'{"feeds": {}}')
+                from runtime_control import enabled
                 feeds = {
                     name: {
+                        "enabled": enabled(name),
                         "last_success": state["feeds"].get(name, {}).get("checked_at"),
                         "last_push_accepted": state["feeds"].get(name, {}).get("last_push_accepted"),
                         "consecutive_failures": state["feeds"].get(name, {}).get("retry_count", 0),
@@ -144,13 +146,24 @@ def respond_to_version(client, version, commit):
                 or not isinstance(requested, datetime)
                 or not timedelta(0) <= request.read_time - requested < timedelta(minutes=1)):
             return
-        fields = {"responded_at": SERVER_TIMESTAMP, "version": version,
-                  "commit": commit}
-        if ping.get("action") == "update":
-            marker = Path(__file__).resolve().parent / ".local-checker" / "update-request"
+        from runtime_control import RUNTIME, read_json
+        runtime = read_json("runtime.json")
+        fields = {
+            "responded_at": SERVER_TIMESTAMP,
+            "version": runtime.get("runtime_version", version),
+            "commit": runtime.get("runtime_commit", commit),
+            "bootstrap_version": runtime.get("bootstrap_version", "unknown"),
+            "bootstrap_commit": runtime.get("bootstrap_commit", "unknown"),
+            "update_status": read_json("update-status.json"),
+            "managed": __import__("os").environ.get("CHECKER_MANAGED") == "1",
+        }
+        if ping.get("action") == "update" and fields["managed"]:
+            marker = RUNTIME / "update-request"
             marker.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             marker.touch(mode=0o600, exist_ok=True)
             fields["result"] = "update check queued"
+        elif ping.get("action") == "update":
+            fields["result"] = "Update unavailable: restart the service with the new run_homelab.py bootstrap"
         ref.update(
             fields,
             option=client.write_option(last_update_time=request.update_time),
@@ -162,6 +175,17 @@ def respond_to_version(client, version, commit):
         logging.warning("Homelab version query unavailable: %s", type(error).__name__)
 
 
+def format_ist(value):
+    if not value:
+        return 'none yet'
+    try:
+        moment = datetime.fromisoformat(value)
+        age = max(0, int((datetime.now(timezone.utc) - moment).total_seconds()))
+        return moment.astimezone(timezone(timedelta(hours=5, minutes=30))).strftime('%d %b %Y, %I:%M:%S %p IST') + f' ({age}s ago)'
+    except (ValueError, TypeError):
+        return str(value)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--key", required=True, type=Path)
@@ -169,10 +193,24 @@ def main():
     action = parser.add_mutually_exclusive_group()
     action.add_argument("--version", action="store_true", help="Ask which checker release the homelab is running.")
     action.add_argument("--update", action="store_true", help="Ask the homelab to check GitHub for an update now.")
+    action.add_argument("--restart-worker", action="store_true", help="Restart the worker without restarting the service.")
+    action.add_argument("--defaults", action="store_true", help="Restore five-second polling with all feeds enabled.")
+    action.add_argument("--interval", type=int, help="Persist polling interval in seconds (1–3600).")
+    action.add_argument("--stats", action="store_true", help="Retrieve statistics, settings and update progress.")
+    action.add_argument("--logs", choices=("recent", "all"), help="Download recent or seven-day logs.")
+    parser.add_argument("--feed", action="append", help="Persist a feed switch, e.g. notices=off.")
+    parser.add_argument("--output", help="Destination ZIP for downloaded logs.")
     args = parser.parse_args()
+    if args.interval is not None and not 1 <= args.interval <= 3600:
+        parser.error("Interval must be 1–3600 seconds")
+    if args.feed and (args.version or args.update or args.stats or args.logs or args.restart_worker or args.defaults):
+        parser.error("Feed switches can only be combined with --interval")
 
     try:
         client, ref = mailbox(args.key, args.database)
+        if args.interval is not None or args.stats or args.logs or args.feed or args.restart_worker or args.defaults:
+            from remote_commands import execute
+            return execute(client, args)
         if args.version or args.update:
             ref = client.document("checker_status/homelab_control")
         request_id = uuid4().hex
@@ -189,15 +227,25 @@ def main():
                 elapsed = time.monotonic() - start
                 print(f"Checker replied in {elapsed:.1f}s (includes waiting for its mailbox check).")
                 if args.version:
-                    print(f"Homelab release: {reply.get('version') or 'untagged'} "
+                    print(f"Runtime release: {reply.get('version') or 'untagged'} "
                           f"({reply.get('commit') or 'unknown commit'}).")
+                    print(f"Bootstrap release: {reply.get('bootstrap_version') or 'unknown'} "
+                          f"({reply.get('bootstrap_commit') or 'unknown commit'}).")
+                if args.version and reply.get("update_status"):
+                    progress = reply['update_status']
+                    print('Update: ' + str(progress.get('state', 'unknown')))
+                    if progress.get('version'): print('  Release: ' + str(progress['version']))
+                    if progress.get('reason'): print('  Details: ' + str(progress['reason']))
+                    if isinstance(progress.get('at'), (int, float)):
+                        print('  Checked: ' + format_ist(datetime.fromtimestamp(progress['at'], timezone.utc).isoformat()))
                 if args.update:
-                    print(f"Homelab {reply.get('version') or 'untagged'}: "
+                    print(f"Homelab runtime {reply.get('version') or 'untagged'}: "
                           f"{reply.get('result') or 'update check queued'}.")
                 for name, info in reply.get("feeds", {}).items():
-                    print(f"{name}: last success {info['last_success'] or 'none yet'}; "
-                          f"consecutive failures {info['consecutive_failures']}; "
-                          f"last push accepted {info.get('last_push_accepted') or 'none yet'}")
+                    print(f"{name}: {'checking' if info.get('enabled', True) else 'manually paused'}")
+                    print(f"  Last successful poll: {format_ist(info['last_success'])}")
+                    print(f"  Consecutive failures: {info['consecutive_failures']}")
+                    print(f"  Last accepted push:   {format_ist(info.get('last_push_accepted'))}")
                 return 0
             time.sleep(1)
         parser.exit(1, f"No reply within {TIMEOUT_SECONDS}s. Check the homelab process and Firestore access.\n")

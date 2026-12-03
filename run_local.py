@@ -1,9 +1,10 @@
-"""Run the two Channel i feeds using a local snapshot."""
+"""Run Channel i feeds using a local snapshot."""
 
 import argparse
 import json
 import logging
 import os
+import signal
 import subprocess
 import threading
 import time
@@ -14,10 +15,11 @@ import firebase_admin
 from firebase_admin import credentials
 
 from poller import feeds, poll_feeds
+from runtime_control import RUNTIME, configure_logging, interval, write_json
 
 
 POLL_INTERVAL = 5
-RUNTIME_DIR = Path(__file__).resolve().parent / ".local-checker"
+RUNTIME_DIR = RUNTIME
 
 
 class Snapshot:
@@ -68,6 +70,10 @@ def main():
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 
+    configure_logging()
+    worker_stop = threading.Event()
+    if os.name == 'posix':
+        signal.signal(signal.SIGTERM, lambda *_: worker_stop.set())
     if args.check:
         snapshot = Snapshot()
         poll_feeds(snapshot)
@@ -116,13 +122,16 @@ def main():
         logging.info("Snapshot: %s", snapshot.path)
         status_stop = threading.Event()
         status_key = args.status_key
-        if status_key is None and os.name == "posix" and args.firebase_key:
+        if status_key is None and args.firebase_key:
             status_key = key_path
         if status_key and not args.without_status:
             from checker_status import publish_app_versions, respond
 
             if not status_key.is_file():
                 parser.exit(1, "The Firestore status key file does not exist.\n")
+            if os.environ.get("CHECKER_MANAGED") == "1":
+                from runtime_control import serve_commands
+                threading.Thread(target=serve_commands, args=(status_key, args.status_database, status_stop), daemon=True, name="remote-commands").start()
             homelab = None
             if os.name == "posix" and args.firebase_key:
                 try:
@@ -146,16 +155,43 @@ def main():
                 args=(status_key, args.status_database, status_stop),
                 daemon=True, name="app-versions",
             ).start()
+        write_json("worker-starting.json", {"pid": os.getpid(), "started_at": time.time()})
         seen = set()
+        completed_cycles = 0
         try:
-            while True:
+            while not worker_stop.is_set():
                 started = time.monotonic()
                 poll_feeds(snapshot)
+                completed_cycles += 1
+                try:
+                    current_state = json.loads(snapshot.data or b'{"feeds":{}}')
+                except (TypeError, ValueError):
+                    current_state = {"feeds": {}}
+                feed_health = {
+                    name: {
+                        "checked_at": feed_state.get("checked_at"),
+                        "consecutive_failures": feed_state.get("retry_count", 0),
+                    }
+                    for name, feed_state in current_state.get("feeds", {}).items()
+                }
+                health = {
+                    "pid": os.getpid(),
+                    "cycles": completed_cycles,
+                    "last_cycle_at": time.time(),
+                    "feeds": feed_health,
+                }
+                write_json("worker-health.json", health)
+                write_json("worker-ready.json", health)
+                logging.info(
+                    "Completed poll cycle %s; feeds in snapshot: %s",
+                    completed_cycles, len(feed_health),
+                )
                 for name, count in snapshot.counts().items():
                     if name not in seen:
                         logging.info("%s ready, %s records in the snapshot", name, count)
                         seen.add(name)
-                time.sleep(max(0, POLL_INTERVAL - (time.monotonic() - started)))
+                while not worker_stop.is_set() and time.monotonic() - started < interval():
+                    worker_stop.wait(min(1, max(0, interval() - (time.monotonic() - started))))
         except KeyboardInterrupt:
             logging.info("Local checker stopped.")
         finally:

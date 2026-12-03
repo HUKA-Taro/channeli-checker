@@ -1,3 +1,6 @@
+import time
+from runtime_control import enabled, metric
+
 import hashlib
 import json
 import logging
@@ -11,6 +14,7 @@ from firebase_admin import credentials, messaging
 
 NOTICE_TOPIC = "noticeboard_v2_alerts"
 PLACEMENT_TOPIC = "placement_v2_alerts"
+INTERNSHIP_TOPIC = "placement_v2_internship_alerts"
 REQUEST_TIMEOUT = 10
 MAX_BACKOFF = 30
 
@@ -60,6 +64,10 @@ def season_year():
 
 def feeds():
     return {
+        "internship_company": {
+            "url": f"https://results.channeli.in/{season_year()}/internship/company/index.json",
+            "topic": INTERNSHIP_TOPIC, "kind": "result", "season": "internship", "view": "company",
+        },
         "notices": {
             "url": "https://channeli.in/api/noticeboard/new/?page=1",
             "topic": NOTICE_TOPIC, "kind": "notice",
@@ -126,15 +134,24 @@ def poll_feeds(blob):
     first_run = not state["feeds"]
 
     for name, feed in active_feeds.items():
+        if not enabled(name):
+            continue
         saved = state["feeds"].get(name, {})
+        started = time.monotonic()
+        push_pending = False
         if parse_time(saved.get("retry_until")) > now():
             continue
         headers = {"User-Agent": "ChanneliNoticeResultChecker/1.0"}
         if saved.get("etag"):
             headers["If-None-Match"] = saved["etag"]
         try:
+            metric(name, "poll_attempts")
             response = requests.get(feed["url"], headers=headers, timeout=REQUEST_TIMEOUT)
+            elapsed = time.monotonic() - started
+            metric(name, "request_seconds", elapsed, last_request_ms=round(elapsed * 1000))
+            logging.info("Feed %s HTTP %s in %.2fs", name, response.status_code, elapsed)
             if response.status_code == 304:
+                metric(name, "poll_successes", last_success=now().isoformat())
                 saved["checked_at"] = now().isoformat()
                 saved["retry_count"] = 0
                 saved.pop("retry_until", None)
@@ -145,10 +162,12 @@ def poll_feeds(blob):
                 saved["retry_count"] = count
                 saved["retry_until"] = (now() + timedelta(seconds=retry_delay(response, count))).isoformat()
                 state["feeds"][name] = saved
+                metric(name, "poll_failures", last_failure=now().isoformat())
                 logging.warning("%s returned %s; backing off", name, response.status_code)
                 continue
             response.raise_for_status()
             payload = response.json()
+            metric(name, "poll_successes", last_success=now().isoformat())
             old = saved.get("records", {})
             last_push = saved.get("last_push_accepted")
             url_changed = saved.get("url") not in (None, feed["url"])
@@ -160,8 +179,13 @@ def poll_feeds(blob):
                 if changes and not quiet_baseline:
                     titles = [str(x.get("title") or "Notice") for x in changes[:3]]
                     body = titles[0] if len(changes) == 1 else f"{len(changes)} new/updated notices: " + "; ".join(titles)
+                    metric(name, "changes_detected", len(changes))
+                    metric(name, "push_attempts")
+                    push_pending = True
                     send_push(feed["topic"], "Noticeboard update", body[:500],
                               {"type": "notice_update", "count": len(changes)})
+                    metric(name, "pushes_accepted")
+                    push_pending = False
                     last_push = now().isoformat()
             else:
                 records, changes = result_diff(old, payload, feed["view"])
@@ -171,15 +195,23 @@ def poll_feeds(blob):
                     else:
                         labels = [str(x.get("studentBranchName") or x.get("studentDegree") or "Branch") for x in changes[:3]]
                     body = f"{feed['season'].title()} {feed['view']} results changed: " + ", ".join(labels)
-                    send_push(feed["topic"], "Placement results updated", body[:500],
+                    metric(name, "changes_detected", len(changes))
+                    metric(name, "push_attempts")
+                    push_pending = True
+                    send_push(feed["topic"], f"{feed['season'].title()} results updated", body[:500],
                               {"type": "placement_result_update", "feed": name, "count": len(changes)})
+                    metric(name, "pushes_accepted")
+                    push_pending = False
                     last_push = now().isoformat()
+            if quiet_baseline:
+                logging.info("Feed %s established baseline with %s records", name, len(records))
             state["feeds"][name] = {
                 "records": records, "etag": response.headers.get("ETag"), "url": feed["url"],
                 "retry_count": 0, "checked_at": now().isoformat(),
                 "last_push_accepted": last_push,
             }
         except requests.RequestException as error:
+            metric(name, "poll_failures", last_failure=now().isoformat())
             count = int(saved.get("retry_count", 0)) + 1
             delay = min(MAX_BACKOFF, 5 * (2 ** min(count, 6)))
             saved["retry_count"] = count
@@ -187,6 +219,8 @@ def poll_feeds(blob):
             state["feeds"][name] = saved
             logging.warning("%s failed; backing off %ss: %s", name, delay, error)
         except Exception:
+            if push_pending: metric(name, "push_failures")
+            metric(name, "processing_failures", last_failure=now().isoformat())
             failures = int(saved.get("retry_count", 0)) + 1
             delay = min(MAX_BACKOFF, 5 * (2 ** min(failures, 6)))
             saved["retry_count"] = failures

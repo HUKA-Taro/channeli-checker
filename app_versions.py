@@ -1,6 +1,7 @@
 """Publish Android version policies from stable GitHub releases."""
 import json
 import logging
+from runtime_control import metric
 import re
 from urllib.error import HTTPError
 from urllib.parse import quote
@@ -71,8 +72,11 @@ def release_policy(app, repo):
 def publish_versions(client):
     for app, repo in RELEASE_REPOS.items():
         try:
+            metric("app_versions", "checks")
             policy = release_policy(app, repo)
             if policy is None:
+                metric("app_versions", "invalid_releases")
+                logging.warning("No valid stable APK release policy for %s", app)
                 continue
             ref = client.document(f"app_versions/{app}")
             previous = ref.get(**RPC_OPTIONS)
@@ -86,6 +90,9 @@ def publish_versions(client):
                            **RPC_OPTIONS)
             else:
                 ref.create(fields, **RPC_OPTIONS)
+            metric("app_versions", "policies_published")
+            logging.info("Published %s version policy %s", app, policy["version"])
         except Exception as error:
+            metric("app_versions", "failures")
             logging.warning("Could not publish %s version policy: %s",
                             app, type(error).__name__)

@@ -1,7 +1,6 @@
 """Windows tray controls for the private Channel i checker."""
 
 import logging
-from logging.handlers import RotatingFileHandler
 import msvcrt
 from pathlib import Path
 from queue import Empty, SimpleQueue
@@ -18,6 +17,7 @@ import pystray
 
 from poller import NOTICE_TOPIC, PLACEMENT_TOPIC, poll_feeds, send_push
 from run_local import POLL_INTERVAL, RUNTIME_DIR, Snapshot
+from runtime_control import configure_logging, interval
 
 
 APPS = {"Noticeboard V2": NOTICE_TOPIC, "Placement V2": PLACEMENT_TOPIC}
@@ -202,6 +202,7 @@ class CheckerWindow:
         threading.Thread(target=self.poll_loop, daemon=True).start()
 
     def poll_loop(self):
+        configure_logging()
         snapshot = Snapshot(RUNTIME_DIR / "poll-state.json")
         status_stop = threading.Event()
         error = False
@@ -225,7 +226,8 @@ class CheckerWindow:
                 poll_feeds(snapshot)
                 counts = snapshot.counts()
                 self.actions.put((self.update_feed_status, (counts,)))
-                self.stop_requested.wait(max(0, POLL_INTERVAL - (time.monotonic() - started)))
+                while not self.stop_requested.is_set() and time.monotonic() - started < interval():
+                    self.stop_requested.wait(min(1, max(0, interval() - (time.monotonic() - started))))
         except Exception:
             logging.exception("Checker stopped unexpectedly")
             error = True
@@ -292,11 +294,7 @@ class CheckerWindow:
 def main():
     startup = "--startup" in sys.argv[1:]
     RUNTIME_DIR.mkdir(exist_ok=True)
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(asctime)s [%(levelname)s] %(message)s",
-        handlers=[RotatingFileHandler(RUNTIME_DIR / "checker.log", maxBytes=512_000, backupCount=2)],
-    )
+    configure_logging()
     with (RUNTIME_DIR / "run.lock").open("a+b") as lock:
         lock.seek(0)
         try:
