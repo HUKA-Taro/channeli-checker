@@ -14,6 +14,7 @@ import io
 RUNTIME = Path(os.environ.get("CHECKER_RUNTIME_DIR", str(Path(__file__).resolve().parent / ".local-checker")))
 LOCK = threading.RLock()
 FEEDS = {"notices", "placement_company", "internship_company"}
+_AUDIT_LOG_NAME = "checker"
 
 def read_json(name, default=None):
     try:
@@ -54,14 +55,69 @@ def configure_logging(name="checker"):
         for path in RUNTIME.glob(f"{prefix}.log.*"):
             if path.is_file() and path.stat().st_mtime < cutoff:
                 path.unlink()
+    for path in RUNTIME.glob("audit*.log.*"):
+        if path.is_file() and path.stat().st_mtime < cutoff:
+            path.unlink()
     root = logging.getLogger()
     root.setLevel(logging.INFO)
     if not any(isinstance(h, TimedRotatingFileHandler) for h in root.handlers):
         handler = TimedRotatingFileHandler(RUNTIME / f"{name}.log", when="midnight", backupCount=7, utc=True, encoding="utf-8")
         handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
         root.addHandler(handler)
+    global _AUDIT_LOG_NAME
+    _AUDIT_LOG_NAME = name
+    _configure_audit_logging(name)
     logging.getLogger("google").setLevel(logging.WARNING)
     logging.getLogger("urllib3").setLevel(logging.WARNING)
+
+
+def _configure_audit_logging(name):
+    RUNTIME.mkdir(parents=True, exist_ok=True)
+    audit = logging.getLogger("checker.audit")
+    audit.setLevel(logging.INFO)
+    audit.propagate = False
+    audit_name = "audit.log" if name == "checker" else f"audit-{name}.log"
+    expected_path = os.path.normcase(os.path.abspath(RUNTIME / audit_name))
+    matching = None
+    for handler in tuple(audit.handlers):
+        if not isinstance(handler, TimedRotatingFileHandler):
+            continue
+        handler_path = os.path.normcase(os.path.abspath(handler.baseFilename))
+        if handler_path == expected_path and matching is None:
+            matching = handler
+        else:
+            audit.removeHandler(handler)
+            handler.close()
+    if matching is None:
+        handler = TimedRotatingFileHandler(
+            RUNTIME / audit_name, when="midnight", backupCount=7,
+            utc=True, encoding="utf-8",
+        )
+        handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
+        audit.addHandler(handler)
+
+
+def audit_event(event, **fields):
+    audit = logging.getLogger("checker.audit")
+    _configure_audit_logging(_AUDIT_LOG_NAME)
+    details = json.dumps(fields, sort_keys=True, separators=(",", ":"), default=str)
+    audit.info("%s %s", event, details)
+
+
+def _archive_log_name(path, today):
+    """Give each exported log a date and a final .log extension."""
+    name = path.name
+    for prefix in ("checker", "supervisor", "bootstrap", "audit", "audit-supervisor", "audit-bootstrap"):
+        stem = f"{prefix}.log"
+        if name == stem:
+            date = today
+        elif name.startswith(stem + "."):
+            date = name[len(stem) + 1:]
+        else:
+            continue
+        label = "checker" if prefix == "checker" else f"checker_{prefix}"
+        return f"{label}_{date}.log"
+    return name
 
 
 _next_cleanup = 0
@@ -121,6 +177,7 @@ def process_commands(client):
         command = snapshot.to_dict() or {}
         if command.get("state") != "pending":
             continue
+        request_id = command.get("request_id")
         requested = command.get("requested_at")
         if not isinstance(requested, datetime) or not 0 <= (snapshot.read_time - requested).total_seconds() <= 120:
             try:
@@ -130,6 +187,7 @@ def process_commands(client):
                 )
             except FailedPrecondition:
                 pass
+            audit_event("remote_command_expired", mailbox=mailbox_name, request_id=request_id)
             continue
         running_write = None
         try:
@@ -138,9 +196,12 @@ def process_commands(client):
                 option=client.write_option(last_update_time=snapshot.update_time), **options,
             )
             action = command.get("action")
+            audit_event("remote_command_started", mailbox=mailbox_name,
+                        action=action, request_id=request_id)
             result = {}
             if action == "settings":
                 with LOCK:
+                    previous_config = settings()
                     config = {"interval": 5, "feeds": {}} if command.get("reset") else settings()
                     if "interval" in command:
                         value = command["interval"]
@@ -153,9 +214,25 @@ def process_commands(client):
                         config.setdefault("feeds", {})[name] = value
                     write_json("settings.json", config)
                     result = config
+                changes = {}
+                if previous_config.get("interval", 5) != config.get("interval", 5):
+                    changes["interval"] = {
+                        "from": previous_config.get("interval", 5),
+                        "to": config.get("interval", 5),
+                    }
+                previous_feeds = previous_config.get("feeds", {})
+                current_feeds = config.get("feeds", {})
+                for feed in sorted(FEEDS):
+                    before = previous_feeds.get(feed, True)
+                    after = current_feeds.get(feed, True)
+                    if before != after:
+                        changes.setdefault("feeds", {})[feed] = {"from": before, "to": after}
+                if changes:
+                    audit_event("settings_changed", request_id=request_id, changes=changes)
             elif action == "restart_worker":
                 (RUNTIME / "restart-worker").touch(mode=0o600)
                 result = {"message": "Worker restart queued"}
+                audit_event("worker_restart_queued", request_id=request_id)
             elif action == "stats":
                 runtime = read_json('runtime.json')
                 if runtime.get('started_at'):
@@ -169,21 +246,33 @@ def process_commands(client):
                     *RUNTIME.glob("checker.log*"),
                     *RUNTIME.glob("supervisor.log*"),
                     *RUNTIME.glob("bootstrap.log*"),
+                    *RUNTIME.glob("audit*.log*"),
                 ])
                 cutoff = time.time() - 7 * 86400
+                today = datetime.now(timezone.utc).date().isoformat()
                 archive = io.BytesIO()
                 with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as z:
+                    used_names = set()
                     for path in files:
                         if not path.is_file() or path.stat().st_mtime < cutoff:
                             continue
                         if mode == "recent" and path.name not in {
                             "checker.log", "supervisor.log", "bootstrap.log",
+                            "audit.log", "audit-supervisor.log", "audit-bootstrap.log",
                         }:
                             continue
                         data = path.read_bytes()
                         if mode == "recent":
                             data = b"\n".join(data.splitlines()[-300:])
-                        z.writestr(path.name, data)
+                        archive_name = _archive_log_name(path, today)
+                        if archive_name in used_names:
+                            base, extension = archive_name[:-4], archive_name[-4:]
+                            suffix = 2
+                            while f"{base}_{suffix}{extension}" in used_names:
+                                suffix += 1
+                            archive_name = f"{base}_{suffix}{extension}"
+                        used_names.add(archive_name)
+                        z.writestr(archive_name, data)
                 encoded = base64.b64encode(archive.getvalue()).decode("ascii")
                 chunks = [encoded[i:i+400000] for i in range(0, len(encoded), 400000)]
                 chunk_ref = ref.collection("chunks")
@@ -201,11 +290,16 @@ def process_commands(client):
             if action == "logs":
                 completion["chunks_available"] = True
             ref.update(completion, option=client.write_option(last_update_time=running_write.update_time), **options)
+            audit_event("remote_command_completed", mailbox=mailbox_name,
+                        action=action, request_id=request_id)
         except FailedPrecondition:
             # A newer request replaced this mailbox while the older action was running.
             continue
         except Exception as error:
             logging.warning("Remote command failed (%s)", type(error).__name__)
+            audit_event("remote_command_failed", mailbox=mailbox_name,
+                        action=command.get("action"), request_id=request_id,
+                        error_type=type(error).__name__)
             if running_write is not None:
                 try:
                     ref.update(

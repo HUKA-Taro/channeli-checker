@@ -159,7 +159,7 @@ Feed names are `notices`, `placement_company`, and `internship_company`. Turning
 & $python .\checker_status.py --key $key --logs all --output .\checker-logs-7-days.zip
 ```
 
-The Home Lab normally checks the mailbox about every 15 seconds. Use `--version` to inspect its version and feed health; use `--stats` for settings, counters, uptime, and update progress; use `--logs` when you need diagnostic detail. Logs rotate and retain about seven days. They record request outcomes and timing, not response bodies, Firebase keys, or authorization headers.
+The Home Lab normally checks the mailbox about every 15 seconds. Use `--version` to inspect its version and feed health; use `--stats` for settings, counters, uptime, and update progress; use `--logs` when you need diagnostic detail. Activity and audit logs rotate daily and retain about seven days. ZIP entries use names such as `checker_YYYY-MM-DD.log` and `checker_audit_YYYY-MM-DD.log`, so VS Code recognizes them as logs. Audit logs record remote command IDs and outcomes, polling setting changes, app-version policy checks (every five minutes), and hourly or requested Checker update checks. They record event details and changed values, not request payloads, Firebase keys, or authorization headers.
 
 ## How managed updates work
 

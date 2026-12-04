@@ -1,5 +1,6 @@
 import importlib.util
 import json
+import logging
 import os
 from pathlib import Path
 import tempfile
@@ -20,6 +21,11 @@ class RuntimeTests(unittest.TestCase):
         self.patch = patch.object(control, "RUNTIME", self.root)
         self.patch.start()
     def tearDown(self):
+        audit = logging.getLogger("checker.audit")
+        for handler in tuple(audit.handlers):
+            audit.removeHandler(handler)
+            handler.flush()
+            handler.close()
         self.patch.stop()
         self.temp.cleanup()
     def test_settings_survive_reload_and_default_all_on(self):
@@ -53,6 +59,21 @@ class RuntimeTests(unittest.TestCase):
         control.metric("notices", "poll_attempts")
         control.metric("notices", "poll_attempts")
         self.assertEqual(control.read_json("statistics.json")["notices"]["poll_attempts"], 2)
+    def test_audit_event_writes_structured_details(self):
+        control.audit_event("remote_command_completed", request_id="MOCK-REQ-1")
+        handler = logging.getLogger("checker.audit").handlers[0]
+        handler.flush()
+        contents = (self.root / "audit.log").read_text()
+        self.assertIn('remote_command_completed {"request_id":"MOCK-REQ-1"}', contents)
+    def test_export_log_names_have_date_and_log_extension(self):
+        self.assertEqual(
+            control._archive_log_name(Path("checker.log.2026-12-03"), "2026-12-04"),
+            "checker_2026-12-03.log",
+        )
+        self.assertEqual(
+            control._archive_log_name(Path("audit-supervisor.log"), "2026-12-04"),
+            "checker_audit-supervisor_2026-12-04.log",
+        )
     def test_same_release_does_not_prepare_or_switch(self):
         release = __import__("io").BytesIO(b'{"tag_name":"v1.1.0"}')
         with patch.object(supervisor, "urlopen", return_value=release), patch.object(supervisor, "git", side_effect=["", "abc"]), patch.object(supervisor, "progress") as progress:

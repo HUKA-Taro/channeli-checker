@@ -1,7 +1,7 @@
 """Publish Android version policies from stable GitHub releases."""
 import json
 import logging
-from runtime_control import metric
+from runtime_control import audit_event, metric
 import re
 from urllib.error import HTTPError
 from urllib.parse import quote
@@ -77,11 +77,16 @@ def publish_versions(client):
             if policy is None:
                 metric("app_versions", "invalid_releases")
                 logging.warning("No valid stable APK release policy for %s", app)
+                audit_event("app_version_check", app=app, result="invalid_release_policy")
                 continue
             ref = client.document(f"app_versions/{app}")
             previous = ref.get(**RPC_OPTIONS)
             old = previous.to_dict() or {}
             if policy["minimum_build"] <= old.get("minimum_build", 0):
+                audit_event(
+                    "app_version_check", app=app, result="unchanged",
+                    version=policy["version"], minimum_build=policy["minimum_build"],
+                )
                 continue
             fields = {**policy, "updated_at": SERVER_TIMESTAMP}
             if previous.exists:
@@ -92,7 +97,13 @@ def publish_versions(client):
                 ref.create(fields, **RPC_OPTIONS)
             metric("app_versions", "policies_published")
             logging.info("Published %s version policy %s", app, policy["version"])
+            audit_event(
+                "app_version_check", app=app, result="policy_published",
+                version=policy["version"], minimum_build=policy["minimum_build"],
+            )
         except Exception as error:
             metric("app_versions", "failures")
             logging.warning("Could not publish %s version policy: %s",
                             app, type(error).__name__)
+            audit_event("app_version_check", app=app, result="failed",
+                        error_type=type(error).__name__)

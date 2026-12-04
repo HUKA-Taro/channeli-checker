@@ -178,7 +178,7 @@ def respond_to_update(client, version, commit):
                 or not isinstance(requested, datetime)
                 or not timedelta(0) <= request.read_time - requested < timedelta(minutes=1)):
             return
-        from runtime_control import RUNTIME, read_json
+        from runtime_control import RUNTIME, audit_event, read_json, write_json
         runtime = read_json("runtime.json")
         fields = {
             "state": "complete",
@@ -193,10 +193,13 @@ def respond_to_update(client, version, commit):
         if ping.get("action") == "update" and fields["managed"]:
             marker = RUNTIME / "update-request"
             marker.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-            marker.touch(mode=0o600, exist_ok=True)
+            write_json("update-request", {"request_id": ping.get("request_id")})
+            audit_event("remote_update_request_queued", request_id=ping.get("request_id"),
+                        version=runtime.get("runtime_version", version))
             fields["result"] = "update check queued"
         elif ping.get("action") == "update":
             fields["result"] = "Update unavailable: restart the service with the new run_homelab.py bootstrap"
+            audit_event("remote_update_request_unavailable", request_id=ping.get("request_id"))
         ref.update(
             fields,
             option=client.write_option(last_update_time=request.update_time),

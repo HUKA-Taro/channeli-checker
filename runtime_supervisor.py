@@ -14,7 +14,7 @@ import threading
 import time
 from urllib.request import Request, urlopen
 
-from runtime_control import RUNTIME, configure_logging, read_json, write_json
+from runtime_control import RUNTIME, audit_event, configure_logging, read_json, write_json
 
 ROOT = Path(__file__).resolve().parent
 SOURCE = Path(os.environ.get("CHECKER_SOURCE_ROOT", str(ROOT))).resolve()
@@ -84,8 +84,9 @@ def validate_python_sources(root):
         ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
 
 
-def stage_update(current):
-    progress("checking")
+def stage_update(current, trigger="hourly", request_id=None):
+    progress("checking", trigger=trigger)
+    audit_event("checker_update_check_started", trigger=trigger, request_id=request_id)
     with urlopen(
         Request(LATEST, headers={"Accept": "application/vnd.github+json",
                                  "User-Agent": "ChanneliChecker-Updater"}),
@@ -104,6 +105,8 @@ def stage_update(current):
     target = git("rev-parse", f"refs/tags/{tag}^{{commit}}")
     if target == current:
         progress("already_current", version=tag, commit=target)
+        audit_event("checker_update_check_completed", trigger=trigger,
+                    request_id=request_id, result="already_current", version=tag)
         return None
     if git("merge-base", current, target) != current:
         raise ValueError("Release is not a forward update from the installed checker")
@@ -144,6 +147,8 @@ def stage_update(current):
         write_json("pending-bootstrap-update.json", pending)
         progress("bootstrap_handoff_pending", version=tag, commit=target,
                  bootstrap_changed=True)
+        audit_event("checker_update_available", trigger=trigger,
+                    request_id=request_id, version=tag, mode="bootstrap")
         return {"mode": "bootstrap", "path": str(candidate)}
 
     write_json("active-release.json", {
@@ -151,6 +156,8 @@ def stage_update(current):
         "version": tag, "commit": target,
     })
     progress("starting", version=tag, commit=target, bootstrap_changed=False)
+    audit_event("checker_update_available", trigger=trigger,
+                request_id=request_id, version=tag, mode="runtime")
     return {"mode": "runtime", "path": str(candidate)}
 
 
@@ -260,6 +267,7 @@ def main():
 
             marker = RUNTIME / "update-request"
             requested = marker.exists()
+            request_info = read_json("update-request") if requested else {}
             handoff_token = os.environ.get("CHECKER_BOOTSTRAP_HANDOFF_TOKEN")
             handoff_pending = bool(
                 handoff_token and (RUNTIME / "bootstrap-transition.json").is_file()
@@ -273,7 +281,9 @@ def main():
                     and (requested or time.monotonic() >= next_update)):
                 next_update = time.monotonic() + 3600
                 try:
-                    result = stage_update(current)
+                    trigger = "remote_request" if requested else "hourly"
+                    request_id = request_info.get("request_id") if requested else None
+                    result = stage_update(current, trigger=trigger, request_id=request_id)
                     if result:
                         return BOOTSTRAP_UPDATE_EXIT if result["mode"] == "bootstrap" else RUNTIME_UPDATE_EXIT
                 except Exception as error:
@@ -281,6 +291,9 @@ def main():
                         "failed",
                         reason=str(error) if isinstance(error, ValueError) else type(error).__name__,
                     )
+                    audit_event("checker_update_check_failed", trigger=trigger,
+                                request_id=request_id,
+                                error_type=type(error).__name__)
                     logging.exception("Update preparation failed; keeping the active checker")
             stop.wait(2)
     finally:
