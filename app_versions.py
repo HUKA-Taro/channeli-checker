@@ -3,9 +3,11 @@ import json
 import logging
 from runtime_control import audit_event, metric
 import re
+from email.utils import parsedate_to_datetime
 from urllib.error import HTTPError
 from urllib.parse import quote
 from urllib.request import Request, urlopen
+import time
 
 from google.cloud.firestore import SERVER_TIMESTAMP
 
@@ -15,7 +17,33 @@ RELEASE_REPOS = {
 }
 TAG = re.compile(r"v(\d+\.\d+\.\d+)$")
 INTERVAL_SECONDS = 300
+MAX_RATE_LIMIT_DELAY_SECONDS = 3600
 RPC_OPTIONS = {"timeout": 5, "retry": None}
+
+
+def github_retry_delay(error):
+    """Return a bounded server-directed cooldown for GitHub API throttling."""
+    if error.code not in {403, 429}:
+        return 0
+    headers = error.headers or {}
+    delay = 0
+    retry_after = headers.get("Retry-After")
+    if retry_after:
+        try:
+            delay = int(retry_after)
+        except ValueError:
+            try:
+                delay = int(parsedate_to_datetime(retry_after).timestamp() - time.time())
+            except (TypeError, ValueError, OverflowError):
+                delay = 0
+    if delay <= 0 and headers.get("X-RateLimit-Remaining") == "0":
+        try:
+            delay = int(headers.get("X-RateLimit-Reset", "0")) - int(time.time())
+        except (TypeError, ValueError):
+            delay = 0
+    if delay <= 0 and (error.code == 429 or "rate limit" in str(error.reason).casefold()):
+        delay = INTERVAL_SECONDS
+    return min(MAX_RATE_LIMIT_DELAY_SECONDS, max(0, delay))
 
 
 def tagged_build_number(app, repo, tag, version):
@@ -23,7 +51,8 @@ def tagged_build_number(app, repo, tag, version):
     for path in paths:
         url = f"https://raw.githubusercontent.com/{repo}/{tag}/{path}"
         try:
-            with urlopen(url, timeout=10) as response:
+            request = Request(url, headers={"User-Agent": "ChanneliChecker"})
+            with urlopen(request, timeout=10) as response:
                 pubspec = response.read().decode("utf-8")
         except HTTPError as error:
             if error.code == 404:
@@ -40,7 +69,7 @@ def tagged_build_number(app, repo, tag, version):
 def release_policy(app, repo):
     request = Request(
         f"https://api.github.com/repos/{repo}/releases/latest",
-        headers={"Accept": "application/vnd.github+json"},
+        headers={"Accept": "application/vnd.github+json", "User-Agent": "ChanneliChecker"},
     )
     with urlopen(request, timeout=10) as response:
         release = json.load(response)
@@ -101,9 +130,24 @@ def publish_versions(client):
                 "app_version_check", app=app, result="policy_published",
                 version=policy["version"], minimum_build=policy["minimum_build"],
             )
+        except HTTPError as error:
+            metric("app_versions", "failures")
+            delay = github_retry_delay(error)
+            logging.warning("Could not publish %s version policy: HTTP %s",
+                            app, error.code)
+            if delay:
+                metric("app_versions", "rate_limited")
+            audit_event(
+                "app_version_check", app=app, result="failed",
+                error_type="HTTPError", http_status=error.code,
+                retry_after_seconds=delay,
+            )
+            if delay:
+                return delay
         except Exception as error:
             metric("app_versions", "failures")
             logging.warning("Could not publish %s version policy: %s",
                             app, type(error).__name__)
             audit_event("app_version_check", app=app, result="failed",
                         error_type=type(error).__name__)
+    return 0

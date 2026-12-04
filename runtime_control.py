@@ -15,12 +15,16 @@ RUNTIME = Path(os.environ.get("CHECKER_RUNTIME_DIR", str(Path(__file__).resolve(
 LOCK = threading.RLock()
 FEEDS = {"notices", "placement_company", "internship_company"}
 _AUDIT_LOG_NAME = "checker"
+COMMAND_LEASE_SECONDS = 600
 
 def read_json(name, default=None):
     try:
-        return json.loads((RUNTIME / name).read_text())
+        data = json.loads((RUNTIME / name).read_text())
     except (OSError, ValueError):
         return {} if default is None else default
+    if not isinstance(data, dict):
+        return {} if default is None else default
+    return data
 
 def write_json(name, data):
     RUNTIME.mkdir(parents=True, exist_ok=True)
@@ -32,7 +36,18 @@ def write_json(name, data):
 
 def settings():
     with LOCK:
-        return read_json("settings.json", {"interval": 5, "feeds": {}})
+        saved = read_json("settings.json", {"interval": 5, "feeds": {}})
+        saved_interval = saved.get("interval", 5)
+        if type(saved_interval) is not int or not 1 <= saved_interval <= 3600:
+            saved_interval = 5
+        saved_feeds = saved.get("feeds", {})
+        if not isinstance(saved_feeds, dict):
+            saved_feeds = {}
+        feeds = {
+            name: value for name, value in saved_feeds.items()
+            if name in FEEDS and type(value) is bool
+        }
+        return {"interval": saved_interval, "feeds": feeds}
 
 def interval():
     return settings().get("interval", 5)
@@ -43,9 +58,15 @@ def enabled(name):
 def metric(feed, event, amount=1, **fields):
     with LOCK:
         data = read_json("statistics.json")
-        row = data.setdefault(feed, {})
-        row[event] = row.get(event, 0) + amount
+        row = data.get(feed)
+        if not isinstance(row, dict):
+            row = {}
+        current = row.get(event, 0)
+        if type(current) not in (int, float):
+            current = 0
+        row[event] = current + amount
         row.update(fields)
+        data[feed] = row
         write_json("statistics.json", data)
 
 def configure_logging(name="checker"):
@@ -98,10 +119,14 @@ def _configure_audit_logging(name):
 
 
 def audit_event(event, **fields):
-    audit = logging.getLogger("checker.audit")
-    _configure_audit_logging(_AUDIT_LOG_NAME)
-    details = json.dumps(fields, sort_keys=True, separators=(",", ":"), default=str)
-    audit.info("%s %s", event, details)
+    try:
+        audit = logging.getLogger("checker.audit")
+        _configure_audit_logging(_AUDIT_LOG_NAME)
+        details = json.dumps(fields, sort_keys=True, separators=(",", ":"), default=str)
+        audit.info("%s %s", event, details)
+    except Exception:
+        # Audit output must not prevent a poll, mailbox command, or update from running.
+        logging.getLogger(__name__).exception("Could not write Checker audit event %s", event)
 
 
 def _archive_log_name(path, today):
@@ -123,11 +148,9 @@ def _archive_log_name(path, today):
 _next_cleanup = 0
 
 def serve_commands(key_path, database, stop):
-    from checker_status import mailbox
-    try:
-        client, _ = mailbox(key_path, database)
-    except Exception as error:
-        logging.warning('Remote command initialization failed: %s', type(error).__name__)
+    from checker_status import mailbox_until_available
+    client, _ = mailbox_until_available(key_path, database, stop, "remote command mailbox")
+    if client is None:
         return
     while not stop.is_set():
         try:
@@ -175,6 +198,25 @@ def process_commands(client):
         ref = mailbox_ref(client, mailbox_name)
         snapshot = ref.get(**options)
         command = snapshot.to_dict() or {}
+        if command.get("state") == "running":
+            started = command.get("started_at")
+            if not isinstance(started, datetime):
+                started = command.get("requested_at")
+            if isinstance(started, datetime):
+                age = (snapshot.read_time - started).total_seconds()
+            else:
+                age = -1
+            if 0 <= age and age > COMMAND_LEASE_SECONDS:
+                try:
+                    ref.update(
+                        {"state": "failed", "error": "Command execution lease expired"},
+                        option=client.write_option(last_update_time=snapshot.update_time), **options,
+                    )
+                    audit_event("remote_command_lease_expired", mailbox=mailbox_name,
+                                request_id=command.get("request_id"))
+                except FailedPrecondition:
+                    continue
+            continue
         if command.get("state") != "pending":
             continue
         request_id = command.get("request_id")

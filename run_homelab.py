@@ -20,14 +20,19 @@ RUNTIME_UPDATE_EXIT = 75
 BOOTSTRAP_UPDATE_EXIT = 76
 READY_STABILITY_SECONDS = 60
 STARTUP_TIMEOUT_SECONDS = 900
+SUPERVISOR_FAILURE_LIMIT = 5
+MAX_RETRY_SECONDS = 60
 STOP = threading.Event()
 
 
 def read_json(name, default=None):
     try:
-        return json.loads((RUNTIME / name).read_text(encoding="utf-8"))
+        data = json.loads((RUNTIME / name).read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return {} if default is None else default
+    if not isinstance(data, dict):
+        return {} if default is None else default
+    return data
 
 
 def write_json(name, value):
@@ -59,8 +64,25 @@ def allowed_release(path):
 def active_record(fallback=None):
     saved = read_json("active-release.json")
     path = saved.get("path") or str(fallback or ROOT)
-    saved["path"] = str(allowed_release(path))
-    return saved
+    try:
+        saved["path"] = str(allowed_release(path))
+        return saved
+    except (TypeError, ValueError, OSError):
+        logging.exception("Active runtime path is invalid; trying a safe fallback")
+
+    for candidate in (saved.get("previous"), fallback, ROOT, SOURCE_ROOT):
+        if not candidate:
+            continue
+        try:
+            recovered = allowed_release(candidate)
+        except (TypeError, ValueError, OSError):
+            continue
+        record = {"path": str(recovered), "failed_path": str(path)}
+        write_json("active-release.json", record)
+        write_json("rejected-release.json", {"path": str(path)})
+        logging.error("Recovered active runtime to %s", recovered)
+        return record
+    raise ValueError("No safe runtime release is available")
 
 
 def configure_bootstrap_logging():
@@ -226,12 +248,15 @@ def run_locked(key_path, initial_release=None, handoff_token=None, previous_boot
         callback = candidate_ready_callback(
             token, release, current, previous_bootstrap
         ) if token else None
+        supervisor_started = time.monotonic()
         try:
             return_code, confirmed = run_supervisor(
                 key_path, release, callback, handoff_token=token
             )
         except Exception:
             logging.exception("Could not start managed runtime from %s", release)
+            if not token:
+                restore_previous(current, release, "Runtime could not start")
             return "failed", {"release": str(release), "reason": "Runtime could not start"}
 
         if token and callback and read_json(f"bootstrap-ready-{token}.json").get("token") == token:
@@ -247,10 +272,17 @@ def run_locked(key_path, initial_release=None, handoff_token=None, previous_boot
             return "candidate_failed", {
                 "release": str(release), "reason": "Candidate failed before the handoff readiness check",
             }
+        runtime_seconds = time.monotonic() - supervisor_started
+        if runtime_seconds >= 300:
+            restart_failures = 0
         if not confirmed:
-            restore_previous(current, release, "Runtime failed its startup readiness window")
+            if restore_previous(current, release, "Runtime failed its startup readiness window"):
+                restart_failures = 0
         restart_failures += 1
-        delay = min(60, 2 ** min(restart_failures, 6))
+        if confirmed and restart_failures >= SUPERVISOR_FAILURE_LIMIT:
+            restore_previous(current, release, "Runtime exited repeatedly after becoming ready")
+            restart_failures = 0
+        delay = min(MAX_RETRY_SECONDS, 2 ** min(restart_failures, 6))
         logging.error("Runtime exited (%s); retrying in %ss", return_code, delay)
         STOP.wait(delay)
     return "stopped", {}
@@ -325,24 +357,8 @@ def stop(*_):
     STOP.set()
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("firebase_key", type=Path)
-    parser.add_argument("--initial-release", type=Path, help=argparse.SUPPRESS)
-    parser.add_argument("--handoff-token", help=argparse.SUPPRESS)
-    parser.add_argument("--previous-bootstrap", type=Path, help=argparse.SUPPRESS)
-    args = parser.parse_args()
-    key_path = args.firebase_key.resolve()
-    if not key_path.is_file():
-        parser.error("Firebase Admin key file does not exist")
-    if key_path.stat().st_mode & 0o077:
-        parser.error("Restrict the Firebase Admin key to the service user (chmod 600)")
-    if args.initial_release:
-        args.initial_release = allowed_release(args.initial_release)
-    RUNTIME.mkdir(mode=0o700, parents=True, exist_ok=True)
-    configure_bootstrap_logging()
-    signal.signal(signal.SIGTERM, stop)
-    signal.signal(signal.SIGINT, stop)
+def run_bootstrap_loop(args, key_path, parser):
+    retry_attempt = 0
     while not STOP.is_set():
         try:
             with (RUNTIME / "updater.lock").open("a+b") as lock:
@@ -354,23 +370,77 @@ def main():
                     key_path, args.initial_release, args.handoff_token,
                     str(args.previous_bootstrap.resolve()) if args.previous_bootstrap else None,
                 )
-        except OSError:
-            logging.exception("Bootstrap lock or runtime-state error")
-            return 1
+        except Exception:
+            if args.handoff_token:
+                logging.exception("Candidate bootstrap failed before readiness")
+                return 1
+            retry_attempt += 1
+            delay = min(MAX_RETRY_SECONDS, 2 ** min(retry_attempt, 6))
+            logging.exception("Bootstrap runtime loop failed; retrying in %ss", delay)
+            STOP.wait(delay)
+            continue
         if outcome == "bootstrap_update":
             if handoff_to_candidate(key_path, details):
                 return 0
             if STOP.is_set():
                 return 0
-            # The old bootstrap remains available and reacquires the lock after rollback.
             args.initial_release = None
             args.handoff_token = None
-            continue
-        if outcome in {"failed", "candidate_failed"}:
+            retry_attempt = 0
+            delay = 5
+        elif outcome in {"failed", "candidate_failed"}:
             logging.error("Bootstrap stopped: %s", details)
-            return 1
-        return 0
+            if args.handoff_token:
+                return 1
+            retry_attempt += 1
+            delay = min(MAX_RETRY_SECONDS, 2 ** min(retry_attempt, 6))
+            logging.error("Keeping bootstrap alive and retrying in %ss", delay)
+        elif outcome == "stopped" or STOP.is_set():
+            return 0
+        else:
+            retry_attempt += 1
+            delay = min(MAX_RETRY_SECONDS, 2 ** min(retry_attempt, 6))
+            logging.error("Unexpected runtime outcome %s; retrying in %ss", outcome, delay)
+        STOP.wait(delay)
     return 0
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("firebase_key", type=Path)
+    parser.add_argument("--initial-release", type=Path, help=argparse.SUPPRESS)
+    parser.add_argument("--handoff-token", help=argparse.SUPPRESS)
+    parser.add_argument("--previous-bootstrap", type=Path, help=argparse.SUPPRESS)
+    args = parser.parse_args()
+    key_path = args.firebase_key.resolve()
+    if args.initial_release:
+        args.initial_release = allowed_release(args.initial_release)
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGINT, stop)
+
+    while not STOP.is_set():
+        try:
+            key_ready = key_path.is_file() and not (key_path.stat().st_mode & 0o077)
+        except OSError:
+            key_ready = False
+        if key_ready:
+            break
+        logging.error("Firebase Admin key is missing or not restricted to the service user; retrying in 30s")
+        STOP.wait(30)
+    if STOP.is_set():
+        return 0
+
+    while not STOP.is_set():
+        try:
+            RUNTIME.mkdir(mode=0o700, parents=True, exist_ok=True)
+            configure_bootstrap_logging()
+            break
+        except OSError:
+            logging.exception("Checker runtime directory is unavailable; retrying in 30s")
+            STOP.wait(30)
+    if STOP.is_set():
+        return 0
+    return run_bootstrap_loop(args, key_path, parser)
 
 
 if __name__ == "__main__":

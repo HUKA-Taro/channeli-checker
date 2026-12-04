@@ -25,16 +25,54 @@ def now():
 
 def parse_time(value):
     try:
-        return datetime.fromisoformat(value)
+        parsed = datetime.fromisoformat(value)
+        return parsed.replace(tzinfo=timezone.utc) if parsed.tzinfo is None else parsed
     except (TypeError, ValueError):
         return datetime.min.replace(tzinfo=timezone.utc)
 
 
 def load_state(blob):
     try:
-        return json.loads(blob.download_blob().readall())
+        state = json.loads(blob.download_blob().readall())
     except FileNotFoundError:
         return {"feeds": {}}
+    except (UnicodeDecodeError, ValueError) as error:
+        logging.warning("Snapshot is unreadable; starting a new baseline (%s)",
+                        type(error).__name__)
+        return {"feeds": {}}
+
+    if not isinstance(state, dict):
+        logging.warning("Snapshot has an invalid shape; starting a new baseline")
+        return {"feeds": {}}
+    saved_feeds = state.get("feeds", {})
+    if not isinstance(saved_feeds, dict):
+        logging.warning("Snapshot feed state is invalid; starting a new baseline")
+        return {"feeds": {}}
+
+    feeds = {}
+    for name, saved in saved_feeds.items():
+        if not isinstance(saved, dict):
+            logging.warning("Snapshot entry for %s is invalid; re-baselining that feed", name)
+            continue
+        valid = dict(saved)
+        records = valid.get("records")
+        if "records" in valid and (
+            not isinstance(records, dict)
+            or any(not isinstance(record, dict) for record in records.values())
+        ):
+            valid.pop("records", None)
+            logging.warning("Snapshot records for %s are invalid; re-baselining that feed", name)
+        etag = valid.get("etag")
+        if etag is not None and not isinstance(etag, str):
+            valid.pop("etag", None)
+            logging.warning("Snapshot ETag for %s is invalid; clearing it", name)
+        retry_count = valid.get("retry_count", 0)
+        if type(retry_count) is not int or retry_count < 0:
+            valid["retry_count"] = 0
+            valid.pop("retry_until", None)
+            logging.warning("Snapshot retry state for %s is invalid; clearing its backoff", name)
+        feeds[name] = valid
+    return {**state, "feeds": feeds}
 
 
 def send_push(topic, title, body, data):

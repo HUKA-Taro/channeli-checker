@@ -38,7 +38,7 @@ The Windows tray app does not update its own code. It can publish app version po
 
 Use the Home Lab mode for a continuously running checker. The service command must run **`run_homelab.py`**. It is the bootstrap that supervises the other processes. **`run_local.py` is only the feed worker and is not the Home Lab service command.**
 
-The host or container manager must keep the command running and restart the container after a host reboot. Run it as a dedicated, unprivileged Linux user.
+The host or container manager must keep the command running and restart the container after a host reboot. During a bootstrap-changing update, the old bootstrap exits after the candidate passes its health window; the service setup must let the candidate continue or restart from the active release. Preserve `.local-checker` across container restarts so the active release and rollback state survive. Run it as a dedicated, unprivileged Linux user.
 
 ```sh
 git clone https://github.com/HUKA-Taro/channeli-checker.git
@@ -159,7 +159,7 @@ Feed names are `notices`, `placement_company`, and `internship_company`. Turning
 & $python .\checker_status.py --key $key --logs all --output .\checker-logs-7-days.zip
 ```
 
-The Home Lab normally checks the mailbox about every 15 seconds. Use `--version` to inspect its version and feed health; use `--stats` for settings, counters, uptime, and update progress; use `--logs` when you need diagnostic detail. Activity and audit logs rotate daily and retain about seven days. ZIP entries use names such as `checker_YYYY-MM-DD.log` and `checker_audit_YYYY-MM-DD.log`, so VS Code recognizes them as logs. Audit logs record remote command IDs and outcomes, polling setting changes, app-version policy checks (every five minutes), and hourly or requested Checker update checks. They record event details and changed values, not request payloads, Firebase keys, or authorization headers.
+The Home Lab normally checks the mailbox about every 15 seconds. Use `--version` to inspect its version and feed health; use `--stats` for settings, counters, uptime, and update progress; use `--logs` when you need diagnostic detail. Activity and audit logs rotate daily and retain about seven days. ZIP entries use names such as `checker_YYYY-MM-DD.log` and `checker_audit_YYYY-MM-DD.log`, so VS Code recognizes them as logs. Audit logs record remote command IDs and outcomes, polling setting changes, app-version policy checks (normally every five minutes, with longer waits when GitHub rate-limits requests), and hourly or requested Checker update checks. They record event details and changed values, not request payloads, Firebase keys, or authorization headers.
 
 ## How managed updates work
 
@@ -169,7 +169,7 @@ The Home Lab has three cooperating processes:
 2. **Runtime supervisor — `runtime_supervisor.py`:** supervises the feed worker, checks the official stable GitHub releases hourly (or on a remote request), stages a candidate in an isolated Git worktree, and prepares the matching Python environment.
 3. **Temporary bootstrap updater — `bootstrap_updater.py`:** runs only when a release changes the bootstrap. It starts the candidate bootstrap and waits for a completed poll cycle and a healthy handoff window. If that fails, it rolls back to the previous bootstrap/runtime.
 
-A runtime-only update is started by the current bootstrap. An update that changes the bootstrap uses the temporary handoff process, which exits after the candidate takes over. Previous runtime files and the persistent `.local-checker` state remain available for rollback and snapshot continuity. This design avoids routine manual restarts after the one-time v1.1 startup. It does not recover a bootstrap process that has crashed unless the host/container manager restarts the service, and it cannot start the service after a host reboot unless that manager is configured to do so.
+A runtime-only update is started by the current bootstrap. An update that changes the bootstrap uses the temporary handoff process, which exits after the candidate takes over. Previous runtime files and the persistent `.local-checker` state remain available for rollback and snapshot continuity. The bootstrap retries recoverable runtime, lock, and state errors itself. A host/container manager is still required to recover from process termination by the operating system (for example, OOM kill or SIGKILL) and to start the service after a host reboot.
 
 The updater accepts only forward releases whose tagged commit is on the official `main` branch. Releases must use a stable `vMAJOR.MINOR.PATCH` tag and include the required runtime files. Future checker releases must preserve this contract.
 

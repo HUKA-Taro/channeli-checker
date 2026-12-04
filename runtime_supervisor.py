@@ -14,7 +14,7 @@ import threading
 import time
 from urllib.request import Request, urlopen
 
-from runtime_control import RUNTIME, audit_event, configure_logging, read_json, write_json
+from runtime_control import RUNTIME, audit_event, configure_logging, interval, read_json, write_json
 
 ROOT = Path(__file__).resolve().parent
 SOURCE = Path(os.environ.get("CHECKER_SOURCE_ROOT", str(ROOT))).resolve()
@@ -25,6 +25,8 @@ RUNTIME_UPDATE_EXIT = 75
 BOOTSTRAP_UPDATE_EXIT = 76
 WORKER_STARTUP_TIMEOUT = 900
 WORKER_STABLE_SECONDS = 30
+WORKER_HEALTH_GRACE_SECONDS = 120
+MIN_WORKER_HEALTH_AGE_SECONDS = 300
 
 
 def git(*args, cwd=None):
@@ -65,6 +67,16 @@ def stop_worker(worker):
     except subprocess.TimeoutExpired:
         worker.kill()
         worker.wait()
+
+
+def worker_health_stale(health, now=None):
+    checked = health.get("last_cycle_at") if isinstance(health, dict) else None
+    if type(checked) not in (int, float):
+        return True
+    age = (time.time() if now is None else now) - checked
+    allowed_age = max(MIN_WORKER_HEALTH_AGE_SECONDS,
+                      interval() + WORKER_HEALTH_GRACE_SECONDS)
+    return age > allowed_age
 
 
 def progress(state, **details):
@@ -235,6 +247,14 @@ def main():
                 and isinstance(health.get("cycles"), int)
                 and health["cycles"] >= 1
             )
+            if worker_ready and worker_health_stale(health):
+                logging.error("Worker health is stale; restarting the polling worker")
+                stop_worker(worker)
+                worker = None
+                stable_since = None
+                ready_worker_pid = None
+                startup = time.monotonic()
+                continue
             if worker_ready:
                 if stable_since is None or ready_worker_pid != worker.pid:
                     stable_since = time.monotonic()

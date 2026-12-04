@@ -21,9 +21,10 @@ POST_READY_STABILITY_SECONDS = 30
 
 def read_json(name):
     try:
-        return json.loads((RUNTIME / name).read_text(encoding="utf-8"))
+        data = json.loads((RUNTIME / name).read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return {}
+    return data if isinstance(data, dict) else {}
 
 
 def write_json(name, value):

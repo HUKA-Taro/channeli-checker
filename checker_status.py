@@ -21,6 +21,8 @@ HOST_TTL = timedelta(seconds=90)
 FEED_NAMES = ("notices", "placement_company", "internship_company")
 TIMEOUT_SECONDS = 40
 RPC_OPTIONS = {"retry": None, "timeout": 5}
+INITIAL_MAILBOX_RETRY_SECONDS = 15
+MAX_MAILBOX_RETRY_SECONDS = 300
 
 
 def mailbox_ref(client, name):
@@ -36,6 +38,20 @@ def mailbox(key_path, database):
         database=database,
     )
     return client, mailbox_ref(client, "status")
+
+
+def mailbox_until_available(key_path, database, stop, service):
+    delay = INITIAL_MAILBOX_RETRY_SECONDS
+    while not stop.is_set():
+        try:
+            return mailbox(key_path, database)
+        except Exception as error:
+            logging.warning("Could not initialize %s: %s; retrying in %ss",
+                            service, type(error).__name__, delay)
+            if stop.wait(delay):
+                break
+            delay = min(MAX_MAILBOX_RETRY_SECONDS, delay * 2)
+    return None, None
 
 
 def publish_heartbeat(client, host_id, feed_state):
@@ -85,21 +101,22 @@ def publish_heartbeat(client, host_id, feed_state):
 def publish_app_versions(key_path, database, stop):
     from app_versions import INTERVAL_SECONDS, publish_versions
 
-    try:
-        client, _ = mailbox(key_path, database)
-    except Exception as error:
-        logging.warning("Could not initialize version publisher: %s", type(error).__name__)
+    client, _ = mailbox_until_available(key_path, database, stop, "version publisher")
+    if client is None:
         return
     while not stop.is_set():
-        publish_versions(client)
-        stop.wait(INTERVAL_SECONDS)
+        try:
+            defer = publish_versions(client) or 0
+        except Exception as error:
+            logging.exception("Version publisher cycle failed; retrying after the normal interval (%s)",
+                              type(error).__name__)
+            defer = 0
+        stop.wait(max(INTERVAL_SECONDS, defer))
 
 
 def respond(key_path, database, snapshot, stop, homelab=None):
-    try:
-        client, ref = mailbox(key_path, database)
-    except Exception as error:
-        logging.warning("Could not initialize status mailbox: %s", type(error).__name__)
+    client, ref = mailbox_until_available(key_path, database, stop, "status mailbox")
+    if client is None:
         return
     host_id = uuid4().hex
     if __import__("os").environ.get("CHECKER_MANAGED") == "1":

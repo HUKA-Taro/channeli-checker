@@ -20,6 +20,7 @@ from runtime_control import RUNTIME, configure_logging, interval, write_json
 
 POLL_INTERVAL = 5
 RUNTIME_DIR = RUNTIME
+MAX_CYCLE_RETRY_SECONDS = 60
 
 
 class Snapshot:
@@ -53,6 +54,55 @@ class Snapshot:
             for name, feed in state["feeds"].items()
             if "records" in feed and not feed.get("retry_count")
         }
+
+
+def poll_worker(snapshot, worker_stop):
+    seen = set()
+    completed_cycles = 0
+    failures = 0
+    while not worker_stop.is_set():
+        started = time.monotonic()
+        try:
+            poll_feeds(snapshot)
+            current_state = json.loads(snapshot.data or b'{"feeds":{}}')
+            feed_states = current_state.get("feeds", {})
+            feed_health = {
+                name: {
+                    "checked_at": feed_state.get("checked_at"),
+                    "consecutive_failures": feed_state.get("retry_count", 0),
+                }
+                for name, feed_state in feed_states.items()
+            }
+            completed_cycles += 1
+            health = {
+                "pid": os.getpid(),
+                "cycles": completed_cycles,
+                "last_cycle_at": time.time(),
+                "feeds": feed_health,
+            }
+            write_json("worker-health.json", health)
+            write_json("worker-ready.json", health)
+            logging.info(
+                "Completed poll cycle %s; feeds in snapshot: %s",
+                completed_cycles, len(feed_health),
+            )
+            for name, count in snapshot.counts().items():
+                if name not in seen:
+                    logging.info("%s ready, %s records in the snapshot", name, count)
+                    seen.add(name)
+            failures = 0
+        except KeyboardInterrupt:
+            logging.info("Local checker stopped.")
+            break
+        except Exception:
+            failures += 1
+            delay = min(MAX_CYCLE_RETRY_SECONDS, 2 ** min(failures, 6))
+            logging.exception("Polling cycle failed; retrying in %ss", delay)
+            if worker_stop.wait(delay):
+                break
+            continue
+        while not worker_stop.is_set() and time.monotonic() - started < interval():
+            worker_stop.wait(min(1, max(0, interval() - (time.monotonic() - started))))
 
 
 def main():
@@ -156,42 +206,8 @@ def main():
                 daemon=True, name="app-versions",
             ).start()
         write_json("worker-starting.json", {"pid": os.getpid(), "started_at": time.time()})
-        seen = set()
-        completed_cycles = 0
         try:
-            while not worker_stop.is_set():
-                started = time.monotonic()
-                poll_feeds(snapshot)
-                completed_cycles += 1
-                try:
-                    current_state = json.loads(snapshot.data or b'{"feeds":{}}')
-                except (TypeError, ValueError):
-                    current_state = {"feeds": {}}
-                feed_health = {
-                    name: {
-                        "checked_at": feed_state.get("checked_at"),
-                        "consecutive_failures": feed_state.get("retry_count", 0),
-                    }
-                    for name, feed_state in current_state.get("feeds", {}).items()
-                }
-                health = {
-                    "pid": os.getpid(),
-                    "cycles": completed_cycles,
-                    "last_cycle_at": time.time(),
-                    "feeds": feed_health,
-                }
-                write_json("worker-health.json", health)
-                write_json("worker-ready.json", health)
-                logging.info(
-                    "Completed poll cycle %s; feeds in snapshot: %s",
-                    completed_cycles, len(feed_health),
-                )
-                for name, count in snapshot.counts().items():
-                    if name not in seen:
-                        logging.info("%s ready, %s records in the snapshot", name, count)
-                        seen.add(name)
-                while not worker_stop.is_set() and time.monotonic() - started < interval():
-                    worker_stop.wait(min(1, max(0, interval() - (time.monotonic() - started))))
+            poll_worker(snapshot, worker_stop)
         except KeyboardInterrupt:
             logging.info("Local checker stopped.")
         finally:

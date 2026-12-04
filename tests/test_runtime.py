@@ -1,18 +1,102 @@
 import importlib.util
+import base64
+import io
 import json
 import logging
 import os
 from pathlib import Path
 import tempfile
+import threading
 import unittest
 from unittest.mock import patch
 import sys
 import types
+from datetime import datetime, timedelta, timezone
+from email.message import Message
+from urllib.error import HTTPError
+import zipfile
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import app_versions
+import checker_status
 import runtime_control as control
 import poller
+import run_local as local
 from run_local import Snapshot
 import runtime_supervisor as supervisor
+
+
+class NeverStop:
+    def is_set(self):
+        return False
+    def wait(self, seconds):
+        return False
+
+
+class StopAfterWaits:
+    def __init__(self, count):
+        self.count = count
+        self.waits = 0
+    def is_set(self):
+        return self.waits >= self.count
+    def wait(self, seconds):
+        self.waits += 1
+        return self.is_set()
+
+
+class FakeMailboxSnapshot:
+    def __init__(self, ref):
+        self.data = dict(ref.data)
+        self.read_time = ref.read_time
+        self.update_time = ref.update_time
+    def to_dict(self):
+        return dict(self.data)
+
+
+class FakeChunkDocument:
+    def __init__(self):
+        self.data = {}
+    def set(self, data, **kwargs):
+        self.data.update(data)
+
+
+class FakeChunkCollection:
+    def __init__(self):
+        self.documents = {}
+    def document(self, name):
+        return self.documents.setdefault(name, FakeChunkDocument())
+
+
+class FakeMailboxRef:
+    def __init__(self, data=None):
+        self.data = data or {"state": "idle"}
+        self.read_time = datetime.now(timezone.utc)
+        self.update_time = self.read_time
+        self.chunks = FakeChunkCollection()
+    def get(self, **kwargs):
+        return FakeMailboxSnapshot(self)
+    def update(self, fields, **kwargs):
+        self.data.update(fields)
+        self.update_time = datetime.now(timezone.utc)
+        return types.SimpleNamespace(update_time=self.update_time)
+    def collection(self, name):
+        assert name == "chunks"
+        return self.chunks
+
+
+class FakeMailboxClient:
+    def write_option(self, **kwargs):
+        return kwargs
+
+
+def load_bootstrap():
+    fake_fcntl = types.SimpleNamespace(LOCK_EX=1, LOCK_NB=2, flock=lambda *_: None)
+    with patch.dict(sys.modules, {"fcntl": fake_fcntl}):
+        spec = importlib.util.spec_from_file_location(
+            "test_bootstrap", Path(__file__).resolve().parents[1] / "run_homelab.py"
+        )
+        bootstrap = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(bootstrap)
+    return bootstrap
 
 class RuntimeTests(unittest.TestCase):
     def setUp(self):
@@ -35,6 +119,18 @@ class RuntimeTests(unittest.TestCase):
         self.assertFalse(control.enabled("notices"))
         self.assertTrue(control.enabled("placement_company"))
         self.assertEqual(json.loads((self.root / "settings.json").read_text())["interval"], 12)
+    def test_malformed_settings_use_safe_defaults(self):
+        control.write_json("settings.json", ["bad"])
+        self.assertEqual(control.settings(), {"interval": 5, "feeds": {}})
+        self.assertEqual(control.interval(), 5)
+        self.assertTrue(control.enabled("notices"))
+        control.write_json("settings.json", {
+            "interval": 0,
+            "feeds": {"notices": "off", "placement_company": False},
+        })
+        self.assertEqual(control.settings(), {
+            "interval": 5, "feeds": {"placement_company": False},
+        })
     def test_disabled_feed_preserves_snapshot_without_network(self):
         control.write_json("settings.json", {"feeds": {"notices": False, "placement_company": False, "internship_company": False}})
         blob = Snapshot()
@@ -44,6 +140,72 @@ class RuntimeTests(unittest.TestCase):
             poller.poll_feeds(blob)
         request.assert_not_called()
         self.assertEqual(json.loads(blob.data)["feeds"]["notices"]["records"], previous["feeds"]["notices"]["records"])
+    def test_http_server_error_records_retry_after_and_keeps_polling(self):
+        control.write_json("settings.json", {
+            "interval": 5,
+            "feeds": {"notices": True, "placement_company": False, "internship_company": False},
+        })
+        response = types.SimpleNamespace(
+            status_code=503, headers={"Retry-After": "15"},
+            raise_for_status=lambda: None,
+        )
+        blob = Snapshot()
+        with patch.object(poller.requests, "get", return_value=response):
+            poller.poll_feeds(blob)
+        state = json.loads(blob.data)
+        self.assertEqual(state["feeds"]["notices"]["retry_count"], 1)
+        self.assertGreater(
+            datetime.fromisoformat(state["feeds"]["notices"]["retry_until"]),
+            datetime.now(timezone.utc) + timedelta(seconds=10),
+        )
+    def test_request_timeout_records_backoff_without_exiting_poller(self):
+        control.write_json("settings.json", {
+            "interval": 5,
+            "feeds": {"notices": True, "placement_company": False, "internship_company": False},
+        })
+        blob = Snapshot()
+        with patch.object(poller.requests, "get", side_effect=poller.requests.Timeout("temporary")):
+            poller.poll_feeds(blob)
+        state = json.loads(blob.data)
+        self.assertEqual(state["feeds"]["notices"]["retry_count"], 1)
+        self.assertIn("retry_until", state["feeds"]["notices"])
+    def test_naive_saved_retry_timestamp_is_treated_as_utc(self):
+        control.write_json("settings.json", {
+            "interval": 5,
+            "feeds": {"notices": True, "placement_company": False, "internship_company": False},
+        })
+        blob = Snapshot()
+        blob.upload_blob(json.dumps({"feeds": {
+            "notices": {"records": {}, "retry_count": 0,
+                        "retry_until": "2000-01-01T00:00:00"},
+        }}), overwrite=True)
+        response = types.SimpleNamespace(
+            status_code=200, headers={}, raise_for_status=lambda: None,
+            json=lambda: {"results": []},
+        )
+        with patch.object(poller.requests, "get", return_value=response) as request:
+            poller.poll_feeds(blob)
+        request.assert_called_once()
+        self.assertNotIn("retry_until", json.loads(blob.data)["feeds"]["notices"])
+    def test_failed_notification_preserves_prior_feed_snapshot_and_retries(self):
+        control.write_json("settings.json", {
+            "interval": 5,
+            "feeds": {"notices": True, "placement_company": False, "internship_company": False},
+        })
+        blob = Snapshot()
+        response = types.SimpleNamespace(status_code=200, headers={}, raise_for_status=lambda: None)
+        response.json = lambda: {"results": [{"id": 1, "title": "Original"}]}
+        with patch.object(poller.requests, "get", return_value=response), patch.object(poller, "send_push"):
+            poller.poll_feeds(blob)
+        original = json.loads(blob.data)["feeds"]["notices"]["records"]
+        response.json = lambda: {"results": [{"id": 1, "title": "Updated"}]}
+        with patch.object(poller.requests, "get", return_value=response), \
+             patch.object(poller, "send_push", side_effect=RuntimeError("temporary push failure")):
+            poller.poll_feeds(blob)
+        state = json.loads(blob.data)["feeds"]["notices"]
+        self.assertEqual(state["records"], original)
+        self.assertEqual(state["retry_count"], 1)
+        self.assertEqual(control.read_json("statistics.json")["notices"]["push_failures"], 1)
     def test_first_internship_poll_baselines_then_change_pushes_only_its_topic(self):
         blob = Snapshot()
         response = types.SimpleNamespace(status_code=200, headers={}, raise_for_status=lambda: None)
@@ -59,6 +221,144 @@ class RuntimeTests(unittest.TestCase):
         control.metric("notices", "poll_attempts")
         control.metric("notices", "poll_attempts")
         self.assertEqual(control.read_json("statistics.json")["notices"]["poll_attempts"], 2)
+    def test_malformed_statistics_are_replaced_without_crashing_metrics(self):
+        control.write_json("statistics.json", ["bad"])
+        control.metric("notices", "poll_attempts")
+        self.assertEqual(
+            control.read_json("statistics.json"),
+            {"notices": {"poll_attempts": 1}},
+        )
+    def test_corrupt_or_malformed_snapshot_is_safely_rebaselined(self):
+        blob = Snapshot()
+        blob.data = b"{truncated"
+        self.assertEqual(poller.load_state(blob), {"feeds": {}})
+        blob.data = json.dumps({
+            "feeds": {
+                "notices": {"records": "bad", "retry_count": "bad"},
+                "placement_company": "bad",
+            },
+        }).encode()
+        state = poller.load_state(blob)
+        self.assertEqual(state["feeds"]["notices"], {"retry_count": 0})
+        self.assertNotIn("placement_company", state["feeds"])
+    def test_worker_retries_cycle_error_without_exiting(self):
+        snapshot = Snapshot()
+        stop = StopAfterWaits(2)
+        attempts = 0
+        def poll_once(snapshot):
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise OSError("temporary")
+            snapshot.data = b'{"feeds":{}}'
+        with patch.object(local, "poll_feeds", side_effect=poll_once), \
+             patch.object(local, "interval", return_value=5):
+            local.poll_worker(snapshot, stop)
+        self.assertEqual(attempts, 2)
+        self.assertEqual(control.read_json("worker-health.json")["cycles"], 1)
+    def test_mailbox_initialization_retries_transient_failure(self):
+        expected = (object(), object())
+        with patch.object(
+            checker_status, "mailbox", side_effect=[OSError("temporary"), expected]
+        ) as initialize:
+            client, ref = checker_status.mailbox_until_available(
+                "unused", "checker-status", NeverStop(), "test mailbox"
+            )
+        self.assertEqual((client, ref), expected)
+        self.assertEqual(initialize.call_count, 2)
+    def test_app_version_publisher_retries_after_unexpected_cycle_error(self):
+        stop = StopAfterWaits(2)
+        client = object()
+        with patch.object(checker_status, "mailbox_until_available", return_value=(client, object())), \
+             patch.object(app_versions, "publish_versions", side_effect=[RuntimeError("temporary"), 0]) as publish:
+            checker_status.publish_app_versions("unused", "checker-status", stop)
+        self.assertEqual(publish.call_count, 2)
+        self.assertEqual(publish.call_args_list[0].args, (client,))
+    def test_github_rate_limit_sets_a_bounded_policy_retry(self):
+        headers = Message()
+        headers["X-RateLimit-Remaining"] = "0"
+        headers["X-RateLimit-Reset"] = str(int(datetime.now(timezone.utc).timestamp()) + 120)
+        error = HTTPError(
+            "https://api.github.com/mock", 403, "rate limit exceeded", headers, io.BytesIO()
+        )
+        with patch.object(app_versions, "release_policy", side_effect=error), \
+             patch.object(app_versions, "metric"), \
+             patch.object(app_versions, "audit_event"):
+            delay = app_versions.publish_versions(object())
+        error.close()
+        self.assertGreaterEqual(delay, 1)
+        self.assertLessEqual(delay, app_versions.MAX_RATE_LIMIT_DELAY_SECONDS)
+    def test_active_release_record_recovers_to_previous_allowed_release(self):
+        bootstrap = load_bootstrap()
+        runtime = self.root / "runtime"
+        runtime.mkdir()
+        valid = self.root / "valid-release"
+        valid.mkdir()
+        missing = runtime / "releases" / "missing"
+        with patch.object(bootstrap, "RUNTIME", runtime), \
+             patch.object(bootstrap, "ROOT", valid), \
+             patch.object(bootstrap, "SOURCE_ROOT", valid):
+            bootstrap.write_json("active-release.json", {
+                "path": str(missing), "previous": str(valid),
+            })
+            record = bootstrap.active_record()
+            self.assertEqual(record["path"], str(valid))
+            self.assertEqual(record["failed_path"], str(missing))
+            self.assertEqual(bootstrap.read_json("rejected-release.json")["path"], str(missing))
+    def test_bootstrap_loop_retries_transient_runtime_exception(self):
+        bootstrap = load_bootstrap()
+        runtime = self.root / "runtime"
+        runtime.mkdir()
+        stop = StopAfterWaits(2)
+        args = types.SimpleNamespace(
+            initial_release=None, handoff_token=None, previous_bootstrap=None,
+        )
+        parser = types.SimpleNamespace(exit=lambda code, message: (_ for _ in ()).throw(SystemExit(code)))
+        with patch.object(bootstrap, "RUNTIME", runtime), \
+             patch.object(bootstrap, "STOP", stop), \
+             patch.object(bootstrap, "run_locked", side_effect=[RuntimeError("temporary"), ("stopped", {})]) as run:
+            self.assertEqual(bootstrap.run_bootstrap_loop(args, self.root / "key.json", parser), 0)
+        self.assertEqual(run.call_count, 2)
+    def test_repeated_ready_supervisor_crashes_roll_back_and_keep_bootstrap_running(self):
+        bootstrap = load_bootstrap()
+        runtime = self.root / "runtime"
+        runtime.mkdir()
+        current = self.root / "current-release"
+        previous = self.root / "previous-release"
+        current.mkdir()
+        previous.mkdir()
+        stop = StopAfterWaits(5)
+        with patch.object(bootstrap, "RUNTIME", runtime), \
+             patch.object(bootstrap, "ROOT", current), \
+             patch.object(bootstrap, "SOURCE_ROOT", previous), \
+             patch.object(bootstrap, "STOP", stop), \
+             patch.object(bootstrap, "run_supervisor", return_value=(1, True)) as run:
+            bootstrap.write_json("active-release.json", {
+                "path": str(current), "previous": str(previous),
+            })
+            result = bootstrap.run_locked(self.root / "firebase-key.json")
+            self.assertEqual(result[0], "stopped")
+            self.assertEqual(run.call_count, 5)
+            self.assertEqual(bootstrap.read_json("active-release.json")["path"], str(previous))
+    def test_runtime_start_exception_restores_previous_release(self):
+        bootstrap = load_bootstrap()
+        runtime = self.root / "runtime"
+        candidate = runtime / "releases" / "candidate"
+        previous = self.root / "previous-release"
+        candidate.mkdir(parents=True)
+        previous.mkdir()
+        with patch.object(bootstrap, "RUNTIME", runtime), \
+             patch.object(bootstrap, "ROOT", previous), \
+             patch.object(bootstrap, "SOURCE_ROOT", previous), \
+             patch.object(bootstrap, "STOP", threading.Event()), \
+             patch.object(bootstrap, "run_supervisor", side_effect=OSError("spawn failed")):
+            bootstrap.write_json("active-release.json", {
+                "path": str(candidate), "previous": str(previous),
+            })
+            outcome, _ = bootstrap.run_locked(self.root / "firebase-key.json")
+            self.assertEqual(outcome, "failed")
+            self.assertEqual(bootstrap.read_json("active-release.json")["path"], str(previous))
+            self.assertEqual(bootstrap.read_json("rejected-release.json")["path"], str(candidate))
     def test_audit_event_writes_structured_details(self):
         control.audit_event("remote_command_completed", request_id="MOCK-REQ-1")
         handler = logging.getLogger("checker.audit").handlers[0]
@@ -74,6 +374,91 @@ class RuntimeTests(unittest.TestCase):
             control._archive_log_name(Path("audit-supervisor.log"), "2026-12-04"),
             "checker_audit-supervisor_2026-12-04.log",
         )
+    def _download_mock_export(self, mode):
+        request_time = datetime.now(timezone.utc)
+        refs = {name: FakeMailboxRef() for name in ("settings", "stats", "worker")}
+        refs["logs"] = FakeMailboxRef({
+            "state": "pending", "request_id": "MOCK-LOGS",
+            "requested_at": request_time, "action": "logs", "range": mode,
+            "previous_chunks": 0,
+        })
+        (self.root / "checker.log").write_bytes(b"active main\n")
+        (self.root / "checker.log.2026-12-03").write_bytes(b"rotated main\n")
+        (self.root / "supervisor.log").write_bytes(b"active supervisor\n")
+        (self.root / "bootstrap.log").write_bytes(b"active bootstrap\n")
+        (self.root / "audit.log").write_bytes(b"previous audit\n")
+        (self.root / "audit-supervisor.log").write_bytes(b"active supervisor audit\n")
+        stale = self.root / "checker.log.2026-11-20"
+        stale.write_bytes(b"outside retention\n")
+        os.utime(stale, (datetime.now().timestamp() - 8 * 86400,) * 2)
+        with patch.dict(os.environ, {"CHECKER_MANAGED": "1"}), \
+             patch.object(control, "cleanup_exports"), \
+             patch.object(checker_status, "mailbox_ref", side_effect=lambda client, name: refs[name]):
+            control.process_commands(FakeMailboxClient())
+        log_ref = refs["logs"]
+        encoded = "".join(
+            log_ref.chunks.documents[name].data["data"]
+            for name in sorted(log_ref.chunks.documents)
+        )
+        return log_ref.data, base64.b64decode(encoded)
+    def test_recent_export_contains_active_dated_logs_and_audit_only(self):
+        _, archive = self._download_mock_export("recent")
+        today = datetime.now(timezone.utc).date().isoformat()
+        with zipfile.ZipFile(__import__("io").BytesIO(archive)) as bundle:
+            names = set(bundle.namelist())
+        self.assertIn(f"checker_{today}.log", names)
+        self.assertIn(f"checker_supervisor_{today}.log", names)
+        self.assertIn(f"checker_audit_{today}.log", names)
+        self.assertIn(f"checker_audit-supervisor_{today}.log", names)
+        self.assertNotIn("checker_2026-12-03.log", names)
+        self.assertNotIn("checker_2026-11-20.log", names)
+    def test_seven_day_export_contains_rotated_logs_and_excludes_expired_files(self):
+        _, archive = self._download_mock_export("all")
+        today = datetime.now(timezone.utc).date().isoformat()
+        with zipfile.ZipFile(__import__("io").BytesIO(archive)) as bundle:
+            names = set(bundle.namelist())
+            self.assertEqual(bundle.read("checker_2026-12-03.log"), b"rotated main\n")
+        self.assertIn(f"checker_bootstrap_{today}.log", names)
+        self.assertIn(f"checker_audit-supervisor_{today}.log", names)
+        self.assertNotIn("checker_2026-11-20.log", names)
+    def test_running_remote_command_lease_expires_after_ten_minutes(self):
+        started = datetime.now(timezone.utc) - timedelta(seconds=control.COMMAND_LEASE_SECONDS + 1)
+        refs = {name: FakeMailboxRef() for name in ("settings", "stats", "worker")}
+        refs["logs"] = FakeMailboxRef({
+            "state": "running", "request_id": "MOCK-STALE",
+            "started_at": started, "action": "logs",
+        })
+        refs["worker"] = FakeMailboxRef({
+            "state": "running", "request_id": "MOCK-LEGACY-STALE",
+            "requested_at": started, "action": "restart_worker",
+        })
+        with patch.dict(os.environ, {"CHECKER_MANAGED": "1"}), \
+             patch.object(control, "cleanup_exports"), \
+             patch.object(checker_status, "mailbox_ref", side_effect=lambda client, name: refs[name]):
+            control.process_commands(FakeMailboxClient())
+        self.assertEqual(refs["logs"].data["state"], "failed")
+        self.assertEqual(refs["logs"].data["error"], "Command execution lease expired")
+        self.assertEqual(refs["worker"].data["state"], "failed")
+    def test_remote_settings_command_persists_and_audits_changed_values(self):
+        requested_at = datetime.now(timezone.utc)
+        refs = {name: FakeMailboxRef() for name in ("stats", "worker", "logs")}
+        refs["settings"] = FakeMailboxRef({
+            "state": "pending", "request_id": "MOCK-SETTINGS",
+            "requested_at": requested_at, "action": "settings",
+            "interval": 30, "feeds": {"notices": False},
+        })
+        with patch.dict(os.environ, {"CHECKER_MANAGED": "1"}), \
+             patch.object(control, "cleanup_exports"), \
+             patch.object(checker_status, "mailbox_ref", side_effect=lambda client, name: refs[name]):
+            control.process_commands(FakeMailboxClient())
+        self.assertEqual(control.interval(), 30)
+        self.assertFalse(control.enabled("notices"))
+        self.assertEqual(refs["settings"].data["state"], "complete")
+        handler = logging.getLogger("checker.audit").handlers[0]
+        handler.flush()
+        contents = (self.root / "audit.log").read_text()
+        self.assertIn('settings_changed {"changes":', contents)
+        self.assertIn('"request_id":"MOCK-SETTINGS"', contents)
     def test_same_release_does_not_prepare_or_switch(self):
         release = __import__("io").BytesIO(b'{"tag_name":"v1.1.0"}')
         with patch.object(supervisor, "urlopen", return_value=release), patch.object(supervisor, "git", side_effect=["", "abc"]), patch.object(supervisor, "progress") as progress:
@@ -84,6 +469,14 @@ class RuntimeTests(unittest.TestCase):
         with patch.object(supervisor, "urlopen", return_value=release), patch.object(supervisor, "git", side_effect=["", "new", "unrelated"]), patch.object(supervisor, "progress"):
             with self.assertRaisesRegex(ValueError, "forward update"):
                 supervisor.stage_update("current")
+    def test_worker_watchdog_allows_configured_interval_and_detects_stalls(self):
+        with patch.object(supervisor, "interval", return_value=5):
+            self.assertFalse(supervisor.worker_health_stale({"last_cycle_at": 800}, now=1000))
+            self.assertTrue(supervisor.worker_health_stale({"last_cycle_at": 600}, now=1000))
+        with patch.object(supervisor, "interval", return_value=3600):
+            self.assertFalse(supervisor.worker_health_stale({"last_cycle_at": 1000}, now=4600))
+            self.assertTrue(supervisor.worker_health_stale({"last_cycle_at": 800}, now=4600))
+        self.assertTrue(supervisor.worker_health_stale({"last_cycle_at": "bad"}, now=1000))
 
     def test_bootstrap_restores_previous_and_rejects_failed_candidate(self):
         import importlib.util
