@@ -98,6 +98,18 @@ def load_bootstrap():
         spec.loader.exec_module(bootstrap)
     return bootstrap
 
+
+def load_bootstrap_updater():
+    fake_fcntl = types.SimpleNamespace()
+    with patch.dict(sys.modules, {"fcntl": fake_fcntl}):
+        spec = importlib.util.spec_from_file_location(
+            "test_bootstrap_updater",
+            Path(__file__).resolve().parents[1] / "bootstrap_updater.py",
+        )
+        updater = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(updater)
+    return updater
+
 class RuntimeTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -359,6 +371,109 @@ class RuntimeTests(unittest.TestCase):
             self.assertEqual(outcome, "failed")
             self.assertEqual(bootstrap.read_json("active-release.json")["path"], str(previous))
             self.assertEqual(bootstrap.read_json("rejected-release.json")["path"], str(candidate))
+    def test_healthy_bootstrap_handoff_installs_candidate_and_keeps_backup(self):
+        updater = load_bootstrap_updater()
+        runtime = self.root / "runtime"
+        installed = self.root / "installed"
+        candidate = runtime / "releases" / "candidate"
+        runtime.mkdir()
+        installed.mkdir()
+        candidate.mkdir(parents=True)
+        old_script = b"# previous launcher\n"
+        new_script = b"# candidate launcher\n"
+        (installed / "run_homelab.py").write_bytes(old_script)
+        (candidate / "run_homelab.py").write_bytes(new_script)
+        pending = {
+            "version": "v1.1.4", "commit": "0123456789abcdef0123456789abcdef01234567",
+            "previous_bootstrap_version": "v1.1.3",
+            "previous_bootstrap_commit": "previous-commit",
+        }
+        (runtime / "pending-bootstrap-update.json").write_text("{}")
+        (runtime / "bootstrap-transition.json").write_text("{}")
+
+        with patch.object(updater, "RUNTIME", runtime), \
+             patch.object(updater, "SOURCE_ROOT", installed):
+            promotion = updater.commit_bootstrap_handoff(
+                candidate, pending, str(installed), str(installed)
+            )
+            self.assertEqual((installed / "run_homelab.py").read_bytes(), new_script)
+            self.assertEqual(Path(promotion["backup"]).read_bytes(), old_script)
+            self.assertFalse((runtime / "pending-bootstrap-update.json").exists())
+            self.assertFalse((runtime / "bootstrap-transition.json").exists())
+            active_bootstrap = updater.read_json("active-bootstrap.json")
+            self.assertEqual(active_bootstrap["path"], str(installed))
+            self.assertEqual(active_bootstrap["version"], "v1.1.4")
+            self.assertEqual(active_bootstrap["commit"], "0123456789ab")
+            self.assertEqual(active_bootstrap["backup"], promotion["backup"])
+            self.assertEqual(updater.read_json("update-status.json")["state"], "updated")
+            next_candidate = runtime / "releases" / "next"
+            next_candidate.mkdir()
+            next_script = b"# next candidate launcher\n"
+            (next_candidate / "run_homelab.py").write_bytes(next_script)
+            next_promotion = updater.promote_bootstrap(next_candidate, installed)
+            self.assertEqual((installed / "run_homelab.py").read_bytes(), next_script)
+            self.assertEqual(
+                Path(next_promotion["backup"]).read_bytes(), new_script
+            )
+            self.assertEqual(
+                list(runtime.glob("bootstrap-backup.py")),
+                [runtime / "bootstrap-backup.py"],
+            )
+    def test_bootstrap_file_is_restored_if_handoff_metadata_commit_fails(self):
+        updater = load_bootstrap_updater()
+        runtime = self.root / "runtime"
+        installed = self.root / "installed"
+        candidate = runtime / "releases" / "candidate"
+        runtime.mkdir()
+        installed.mkdir()
+        candidate.mkdir(parents=True)
+        old_script = b"# previous launcher\n"
+        (installed / "run_homelab.py").write_bytes(old_script)
+        (candidate / "run_homelab.py").write_bytes(b"# candidate launcher\n")
+        pending = {
+            "version": "v1.1.4",
+            "commit": "0123456789abcdef0123456789abcdef01234567",
+        }
+        write_json = updater.write_json
+
+        def fail_bootstrap_metadata(name, value):
+            if name == "active-bootstrap.json":
+                raise OSError("simulated metadata failure")
+            write_json(name, value)
+
+        with patch.object(updater, "RUNTIME", runtime), \
+             patch.object(updater, "SOURCE_ROOT", installed), \
+             patch.object(updater, "write_json", side_effect=fail_bootstrap_metadata):
+            with self.assertRaisesRegex(OSError, "simulated metadata failure"):
+                updater.commit_bootstrap_handoff(
+                    candidate, pending, str(installed), str(installed)
+                )
+        self.assertEqual((installed / "run_homelab.py").read_bytes(), old_script)
+    def test_bootstrap_version_uses_persisted_metadata_after_launcher_promotion(self):
+        installed = self.root / "installed"
+        installed.mkdir()
+        (installed / "run_homelab.py").write_text("# promoted launcher\n")
+        control.write_json("active-bootstrap.json", {
+            "path": str(installed), "version": "v1.1.4", "commit": "promoted-commit",
+        })
+        with patch.object(supervisor, "release_metadata", return_value={
+            "version": "v1.1.3", "commit": "old-commit",
+        }):
+            self.assertEqual(supervisor.bootstrap_metadata(installed), {
+                "version": "v1.1.4", "commit": "promoted-commit",
+            })
+    def test_malformed_bootstrap_metadata_falls_back_to_checkout_version(self):
+        installed = self.root / "installed"
+        installed.mkdir()
+        control.write_json("active-bootstrap.json", {
+            "path": ["invalid"], "version": "v1.1.4", "commit": "bad-commit",
+        })
+        with patch.object(supervisor, "release_metadata", return_value={
+            "version": "v1.1.3", "commit": "checkout-commit",
+        }):
+            self.assertEqual(supervisor.bootstrap_metadata(installed), {
+                "version": "v1.1.3", "commit": "checkout-commit",
+            })
     def test_audit_event_writes_structured_details(self):
         control.audit_event("remote_command_completed", request_id="MOCK-REQ-1")
         handler = logging.getLogger("checker.audit").handlers[0]

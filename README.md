@@ -38,7 +38,7 @@ The Windows tray app does not update its own code. It can publish app version po
 
 Use the Home Lab mode for a continuously running checker. The service command must run **`run_homelab.py`**. It is the bootstrap that supervises the other processes. **`run_local.py` is only the feed worker and is not the Home Lab service command.**
 
-The host or container manager must keep the command running and restart the container after a host reboot. During a bootstrap-changing update, the old bootstrap exits after the candidate passes its health window; the service setup must let the candidate continue or restart from the active release. Preserve `.local-checker` across container restarts so the active release and rollback state survive. Run it as a dedicated, unprivileged Linux user.
+The host or container manager must restart the service when `run_homelab.py` exits and restart the container after a host reboot. After a bootstrap-changing update passes its health window, the updater keeps one backup at `.local-checker/bootstrap-backup.py`, atomically replaces `run_homelab.py` in the source checkout, and exits so the service can restart from that installed launcher. The next successful bootstrap update replaces that single backup. Preserve `.local-checker` across container restarts and give the dedicated, unprivileged service user write access to the checkout and runtime directory.
 
 ```sh
 git clone https://github.com/HUKA-Taro/channeli-checker.git
@@ -167,9 +167,9 @@ The Home Lab has three cooperating processes:
 
 1. **Bootstrap — `run_homelab.py`:** owns the single-instance lock and starts or restarts the active runtime.
 2. **Runtime supervisor — `runtime_supervisor.py`:** supervises the feed worker, checks the official stable GitHub releases hourly (or on a remote request), stages a candidate in an isolated Git worktree, and prepares the matching Python environment.
-3. **Temporary bootstrap updater — `bootstrap_updater.py`:** runs only when a release changes the bootstrap. It starts the candidate bootstrap and waits for a completed poll cycle and a healthy handoff window. If that fails, it rolls back to the previous bootstrap/runtime.
+3. **Temporary bootstrap updater — `bootstrap_updater.py`:** runs only when a release changes the bootstrap. It starts the candidate bootstrap and waits for a completed poll cycle and a healthy handoff window. If healthy, it backs up and atomically installs the candidate `run_homelab.py`; if the install or metadata commit fails, it restores the previous launcher and rolls back the runtime.
 
-A runtime-only update is started by the current bootstrap. An update that changes the bootstrap uses the temporary handoff process, which exits after the candidate takes over. Previous runtime files and the persistent `.local-checker` state remain available for rollback and snapshot continuity. The bootstrap retries recoverable runtime, lock, and state errors itself. A host/container manager is still required to recover from process termination by the operating system (for example, OOM kill or SIGKILL) and to start the service after a host reboot.
+A runtime-only update is started by the current bootstrap. An update that changes the bootstrap uses the temporary handoff process; after the candidate is healthy, it installs the candidate launcher and exits so the service manager restarts the same command with the new file. Previous runtime files, the launcher backup, and persistent `.local-checker` state remain available for rollback and snapshot continuity. The bootstrap retries recoverable runtime, lock, and state errors itself. A host/container manager is still required to recover from process termination by the operating system (for example, OOM kill or SIGKILL) and to start the service after a host reboot.
 
 The updater accepts only forward releases whose tagged commit is on the official `main` branch. Releases must use a stable `vMAJOR.MINOR.PATCH` tag and include the required runtime files. Future checker releases must preserve this contract.
 

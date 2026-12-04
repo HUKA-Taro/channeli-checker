@@ -149,11 +149,15 @@ def stage_update(current, trigger="hourly", request_id=None):
     bootstrap_changed = source_digest(BOOTSTRAP) != source_digest(candidate)
     previous_runtime = str(ROOT)
     if bootstrap_changed:
+        old_bootstrap = bootstrap_metadata(BOOTSTRAP)
+        active_bootstrap = read_json("active-bootstrap.json")
         pending = {
             "candidate": str(candidate), "previous_runtime": previous_runtime,
             "previous_bootstrap": str(BOOTSTRAP),
             "older_runtime": read_json("active-release.json").get("previous"),
-            "older_bootstrap": read_json("active-bootstrap.json").get("previous"),
+            "older_bootstrap": active_bootstrap.get("previous"),
+            "previous_bootstrap_version": old_bootstrap["version"],
+            "previous_bootstrap_commit": old_bootstrap["commit"],
             "version": tag, "commit": target, "requested_at": time.time(),
         }
         write_json("pending-bootstrap-update.json", pending)
@@ -185,6 +189,16 @@ def release_metadata(root):
     }
 
 
+def bootstrap_metadata(root):
+    """Use the recorded release for an installed launcher outside the Git worktree."""
+    saved = read_json("active-bootstrap.json")
+    version, commit = saved.get("version"), saved.get("commit")
+    if (saved.get("path") == str(Path(root).resolve())
+            and isinstance(version, str) and isinstance(commit, str)):
+        return {"version": version, "commit": commit}
+    return release_metadata(root)
+
+
 def main():
     configure_logging("supervisor")
     stop = threading.Event()
@@ -193,7 +207,7 @@ def main():
     python = python_for(ROOT)
     current = git("rev-parse", "HEAD", cwd=ROOT)
     runtime_meta = release_metadata(ROOT)
-    bootstrap_meta = release_metadata(BOOTSTRAP)
+    bootstrap_meta = bootstrap_metadata(BOOTSTRAP)
     write_json("runtime.json", {
         "version": runtime_meta["version"], "commit": current[:12],
         "runtime_version": runtime_meta["version"], "runtime_commit": current[:12],
