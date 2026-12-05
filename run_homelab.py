@@ -1,5 +1,7 @@
 """Persistent Linux bootstrap for the managed Channel i checker."""
 
+# v1.1.8: comment-only change to exercise the installed-bootstrap update path.
+
 import argparse
 import fcntl
 import json
