@@ -20,6 +20,40 @@ STARTUP_TIMEOUT_SECONDS = 900
 POST_READY_STABILITY_SECONDS = 30
 
 
+def polling_interval():
+    value = read_json("settings.json").get("interval", 5)
+    return value if type(value) is int and 1 <= value <= 3600 else 5
+
+
+class CandidateObservation:
+    """Require continuous health and actual cycle progress for one worker."""
+
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self.started = None
+        self.worker_pid = None
+        self.first_cycle = None
+        self.last_cycle = None
+
+    def observe(self, healthy, worker, now):
+        if not healthy:
+            self.reset()
+            return False
+        pid, cycles = worker.get("pid"), worker.get("cycles")
+        if type(pid) is not int or type(cycles) is not int or cycles < 1:
+            self.reset()
+            return False
+        if pid != self.worker_pid or self.started is None or cycles < self.last_cycle:
+            self.started, self.worker_pid, self.first_cycle = now, pid, cycles
+            self.last_cycle = cycles
+            return False
+        advanced = cycles > self.last_cycle
+        self.last_cycle = cycles
+        return now - self.started >= POST_READY_STABILITY_SECONDS and advanced
+
+
 def read_json(name):
     try:
         data = json.loads((RUNTIME / name).read_text(encoding="utf-8"))
@@ -95,6 +129,14 @@ def restore_bootstrap(promotion):
 def commit_bootstrap_handoff(candidate, pending, previous_runtime, previous_bootstrap):
     promotion = promote_bootstrap(candidate, previous_bootstrap)
     try:
+        # Test the installed launcher with the same interpreter and adjacent files
+        # Docker will use, before committing metadata or stopping the candidate.
+        subprocess.run(
+            [sys.executable, "-c",
+             "import runpy,sys; m=runpy.run_path(sys.argv[1]); m['configure_bootstrap_logging']()",
+             promotion["target"]],
+            cwd=previous_bootstrap, check=True, timeout=30,
+        )
         write_json("active-release.json", {
             "path": str(candidate), "previous": previous_runtime,
             "commit": pending.get("commit"), "version": pending.get("version"),
@@ -106,14 +148,31 @@ def commit_bootstrap_handoff(candidate, pending, previous_runtime, previous_boot
             "commit": (pending.get("commit") or "")[:12],
             "version": pending.get("version"),
         })
+        requested_at = time.time()
+        confirmation = {
+            "state": "awaiting_restart_confirmation", "stage": "installed_restart",
+            "candidate": str(candidate), "previous_runtime": previous_runtime,
+            "previous_bootstrap": previous_bootstrap,
+            "previous_bootstrap_version": pending.get("previous_bootstrap_version"),
+            "previous_bootstrap_commit": pending.get("previous_bootstrap_commit"),
+            "older_runtime": pending.get("older_runtime"),
+            "older_bootstrap": pending.get("older_bootstrap"),
+            "request_id": pending.get("request_id"),
+            "version": pending.get("version"), "commit": pending.get("commit"),
+            "backup": promotion["backup"], "target": promotion["target"],
+            "requested_at": requested_at, "deadline": requested_at + STARTUP_TIMEOUT_SECONDS,
+        }
+        write_json("restart-confirmation.json", confirmation)
         write_json("update-status.json", {
-            "state": "updated", "version": pending.get("version"),
+            "state": "awaiting_restart_confirmation", "stage": "installed_restart",
+            "version": pending.get("version"),
             "commit": pending.get("commit"), "bootstrap_updated": True,
             "bootstrap_backup": promotion["backup"], "at": time.time(),
         })
         for name in ("pending-bootstrap-update.json", "bootstrap-transition.json"):
             (RUNTIME / name).unlink(missing_ok=True)
     except Exception:
+        (RUNTIME / "restart-confirmation.json").unlink(missing_ok=True)
         try:
             restore_bootstrap(promotion)
         except Exception:
@@ -147,6 +206,11 @@ def candidate_is_healthy(process, token, candidate):
     active_bootstrap = read_json("active-bootstrap.json")
     supervisor = read_json("supervisor-ready.json")
     worker = read_json("worker-health.json")
+    heartbeat = read_json("firestore-heartbeat.json")
+    now = time.time()
+    checked, heartbeat_at = worker.get("last_cycle_at"), heartbeat.get("at")
+    fresh_worker = type(checked) in (int, float) and 0 <= now - checked <= max(300, polling_interval() + 120)
+    fresh_heartbeat = type(heartbeat_at) in (int, float) and 0 <= now - heartbeat_at <= 90
     return bool(
         ready.get("token") == token
         and ready.get("pid") == process.pid
@@ -158,6 +222,8 @@ def candidate_is_healthy(process, token, candidate):
         and worker.get("pid") == ready.get("worker_pid")
         and isinstance(worker.get("cycles"), int)
         and worker["cycles"] >= 1
+        and fresh_worker and fresh_heartbeat
+        and heartbeat.get("pid") == worker.get("pid")
     )
 
 
@@ -172,7 +238,8 @@ def stop_candidate(process):
         process.wait()
 
 
-def rollback(candidate, previous_runtime, previous_bootstrap, reason, pending=None):
+def rollback(candidate, previous_runtime, previous_bootstrap, reason, pending=None,
+             error_code="CANDIDATE_HEALTH_TIMEOUT"):
     pending = pending or {}
     active_runtime = read_json("active-release.json")
     if active_runtime.get("path") == str(candidate):
@@ -190,7 +257,10 @@ def rollback(candidate, previous_runtime, previous_bootstrap, reason, pending=No
     write_json("rejected-release.json", {"path": str(candidate)})
     write_json("update-status.json", {
         "state": "rolled_back", "failed_release": str(candidate),
-        "reason": reason, "at": time.time(),
+        "reason": reason, "error_code": error_code,
+        "stage": "installed_startup" if error_code == "INSTALLED_STARTUP_FAILED" else "candidate_validation",
+        "request_id": pending.get("request_id"),
+        "version": pending.get("version"), "commit": pending.get("commit"), "at": time.time(),
     })
     for name in ("pending-bootstrap-update.json", "bootstrap-transition.json"):
         (RUNTIME / name).unlink(missing_ok=True)
@@ -212,10 +282,13 @@ def main():
     key_path = args.key.resolve()
     if not key_path.is_file() or key_path.stat().st_mode & 0o077:
         parser.error("Firebase Admin key is missing or is not restricted to the service user")
+    existing_handlers = set(logging.getLogger().handlers)
     logging.basicConfig(
         filename=RUNTIME / "bootstrap.log", level=logging.INFO,
-        format="%(asctime)s %(levelname)s %(message)s",
+        format="%(asctime)s IST %(levelname)s %(message)s",
     )
+    for handler in set(logging.getLogger().handlers) - existing_handlers:
+        handler.formatter.converter = lambda timestamp: time.gmtime(timestamp + 19800)
     signal.signal(signal.SIGTERM, stop)
     signal.signal(signal.SIGINT, stop)
 
@@ -234,6 +307,12 @@ def main():
             raise FileNotFoundError("Candidate temporary updater is missing")
     except (KeyError, ValueError, OSError) as error:
         logging.exception("Invalid pending bootstrap update")
+        write_json("update-status.json", {
+            "state": "failed", "error_code": "INVALID_UPDATE_REQUEST",
+            "stage": "candidate_validation", "reason": str(error),
+            "version": pending.get("version"), "request_id": pending.get("request_id"),
+            "at": time.time(),
+        })
         return 1
 
     token = uuid4().hex
@@ -244,8 +323,10 @@ def main():
         "updater_pid": os.getpid(),
     })
     write_json("update-status.json", {
-        "state": "bootstrap_handoff_starting", "version": pending.get("version"),
-        "commit": pending.get("commit"), "at": time.time(),
+        "state": "validating_candidate", "stage": "candidate_validation",
+        "version": pending.get("version"),
+        "commit": pending.get("commit"), "request_id": pending.get("request_id"),
+        "at": time.time(),
     })
 
     env = os.environ.copy()
@@ -262,6 +343,7 @@ def main():
     ]
     candidate_process = None
     failure_reason = "Candidate bootstrap did not become healthy"
+    error_code = "CANDIDATE_HEALTH_TIMEOUT"
     try:
         candidate_process = subprocess.Popen(
             command, cwd=candidate, env=env,
@@ -273,35 +355,42 @@ def main():
             "candidate_pid": candidate_process.pid, "started_at": time.time(),
             "updater_pid": os.getpid(),
         })
-        deadline = time.monotonic() + STARTUP_TIMEOUT_SECONDS
-        stable_since = None
+        deadline = time.monotonic() + max(STARTUP_TIMEOUT_SECONDS, polling_interval() + 600)
+        observation = CandidateObservation()
         while not STOP and time.monotonic() < deadline:
             if candidate_process.poll() is not None:
                 failure_reason = f"Candidate bootstrap exited with code {candidate_process.returncode}"
+                error_code = "CANDIDATE_EXITED"
                 break
-            if candidate_is_healthy(candidate_process, token, candidate):
-                if stable_since is None:
-                    stable_since = time.monotonic()
-                elif time.monotonic() - stable_since >= POST_READY_STABILITY_SECONDS:
-                    commit_bootstrap_handoff(
-                        candidate, pending, previous_runtime, previous_bootstrap
-                    )
-                    logging.info("Bootstrap handoff committed to %s", candidate)
-                    return 0
-            else:
-                stable_since = None
+            previous_worker, previous_started = observation.worker_pid, observation.started
+            ready = observation.observe(candidate_is_healthy(candidate_process, token, candidate),
+                                        read_json("worker-health.json"), time.monotonic())
+            if previous_started is not None and observation.started != previous_started:
+                logging.warning("Candidate observation reset: health lost or worker changed (previous worker %s)",
+                                previous_worker)
+            if observation.started is not None and previous_started != observation.started:
+                logging.info("Observing candidate worker %s for at least %ss with advancing cycles and Firestore heartbeats",
+                             observation.worker_pid, POST_READY_STABILITY_SECONDS)
+            if ready:
+                error_code = "INSTALLED_STARTUP_FAILED"
+                commit_bootstrap_handoff(candidate, pending, previous_runtime, previous_bootstrap)
+                logging.info("Bootstrap handoff committed to %s; awaiting Docker restart", candidate)
+                return 0
             time.sleep(1)
         if STOP:
             failure_reason = "Bootstrap handoff was interrupted"
+            error_code = "UPDATE_INTERRUPTED"
         elif time.monotonic() >= deadline:
-            failure_reason = f"Candidate did not become healthy within {STARTUP_TIMEOUT_SECONDS}s"
+            failure_reason = "Candidate did not complete its healthy observation window before the startup deadline"
     except Exception as error:
+        if error_code != "INSTALLED_STARTUP_FAILED":
+            error_code = "UPDATE_HELPER_ERROR"
         failure_reason = f"Temporary updater error: {type(error).__name__}"
         logging.exception("Temporary bootstrap handoff failed")
     finally:
         if candidate_process is not None and candidate_process.poll() is None:
             stop_candidate(candidate_process)
-    rollback(candidate, previous_runtime, previous_bootstrap, failure_reason, pending)
+    rollback(candidate, previous_runtime, previous_bootstrap, failure_reason, pending, error_code)
     return 1
 
 

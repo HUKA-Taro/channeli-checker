@@ -394,9 +394,10 @@ class RuntimeTests(unittest.TestCase):
 
         with patch.object(updater, "RUNTIME", runtime), \
              patch.object(updater, "SOURCE_ROOT", installed):
-            promotion = updater.commit_bootstrap_handoff(
-                candidate, pending, str(installed), str(installed)
-            )
+            with patch.object(updater.subprocess, "run"):
+                promotion = updater.commit_bootstrap_handoff(
+                    candidate, pending, str(installed), str(installed)
+                )
             self.assertEqual((installed / "run_homelab.py").read_bytes(), new_script)
             self.assertEqual(Path(promotion["backup"]).read_bytes(), old_script)
             self.assertFalse((runtime / "pending-bootstrap-update.json").exists())
@@ -406,7 +407,7 @@ class RuntimeTests(unittest.TestCase):
             self.assertEqual(active_bootstrap["version"], "v1.1.4")
             self.assertEqual(active_bootstrap["commit"], "0123456789ab")
             self.assertEqual(active_bootstrap["backup"], promotion["backup"])
-            self.assertEqual(updater.read_json("update-status.json")["state"], "updated")
+            self.assertEqual(updater.read_json("update-status.json")["state"], "awaiting_restart_confirmation")
             next_candidate = runtime / "releases" / "next"
             next_candidate.mkdir()
             next_script = b"# next candidate launcher\n"
@@ -446,9 +447,10 @@ class RuntimeTests(unittest.TestCase):
              patch.object(updater, "SOURCE_ROOT", installed), \
              patch.object(updater, "write_json", side_effect=fail_bootstrap_metadata):
             with self.assertRaisesRegex(OSError, "simulated metadata failure"):
-                updater.commit_bootstrap_handoff(
-                    candidate, pending, str(installed), str(installed)
-                )
+                with patch.object(updater.subprocess, "run"):
+                    updater.commit_bootstrap_handoff(
+                        candidate, pending, str(installed), str(installed)
+                    )
         self.assertEqual((installed / "run_homelab.py").read_bytes(), old_script)
     def test_bootstrap_version_uses_persisted_metadata_after_launcher_promotion(self):
         installed = self.root / "installed"

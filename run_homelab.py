@@ -4,6 +4,8 @@ import argparse
 import fcntl
 import json
 import logging
+from logging.handlers import TimedRotatingFileHandler
+from datetime import datetime, timedelta, timezone, time as datetime_time
 import os
 from pathlib import Path
 import signal
@@ -11,6 +13,7 @@ import subprocess
 import sys
 import threading
 import time
+import math
 
 ROOT = Path(__file__).resolve().parent
 SOURCE_ROOT = Path(os.environ.get("CHECKER_SOURCE_ROOT", str(ROOT))).resolve()
@@ -21,7 +24,30 @@ READY_STABILITY_SECONDS = 60
 STARTUP_TIMEOUT_SECONDS = 900
 SUPERVISOR_FAILURE_LIMIT = 5
 MAX_RETRY_SECONDS = 60
+INSTALLED_OBSERVATION_SECONDS = 300
 STOP = threading.Event()
+IST = timezone(timedelta(hours=5, minutes=30))
+
+
+class BootstrapFormatter(logging.Formatter):
+    def formatTime(self, record, datefmt=None):
+        stamp = datetime.fromtimestamp(record.created, IST)
+        return stamp.strftime("%Y-%m-%d %H:%M:%S,%f")[:-3] + " IST"
+
+
+class BootstrapLogHandler(TimedRotatingFileHandler):
+    def computeRollover(self, currentTime):
+        current = datetime.fromtimestamp(currentTime, IST)
+        midnight = datetime.combine(current.date() + timedelta(days=1), datetime_time.min, tzinfo=IST)
+        return int(midnight.timestamp())
+
+    def doRollover(self):
+        # The parent uses UTC to name archives; shift only the archive date to IST.
+        self.rolloverAt += 19800
+        try:
+            super().doRollover()
+        finally:
+            self.rolloverAt = self.computeRollover(time.time())
 
 
 def read_json(name, default=None):
@@ -85,17 +111,17 @@ def active_record(fallback=None):
 
 
 def configure_bootstrap_logging():
-    from runtime_control import ISTFormatter, ISTTimedRotatingFileHandler
-
+    # Docker restarts this file beside an older checkout after promotion.
+    # Bootstrap startup must depend only on Python's standard library.
     RUNTIME.mkdir(mode=0o700, parents=True, exist_ok=True)
     logger = logging.getLogger()
     logger.setLevel(logging.INFO)
     if not logger.handlers:
-        handler = ISTTimedRotatingFileHandler(
+        handler = BootstrapLogHandler(
             RUNTIME / "bootstrap.log", when="midnight", backupCount=7,
             utc=True, encoding="utf-8",
         )
-        handler.setFormatter(ISTFormatter("%(asctime)s %(levelname)s %(message)s"))
+        handler.setFormatter(BootstrapFormatter("%(asctime)s %(levelname)s %(message)s"))
         logger.addHandler(handler)
 
 
@@ -161,6 +187,87 @@ def ready_for(process, status):
     return True, (process.pid, worker_pid)
 
 
+def confirm_installed_restart(release, status):
+    pending = read_json("restart-confirmation.json")
+    if (not pending or ROOT != SOURCE_ROOT
+            or pending.get("candidate") != str(release)):
+        return
+    heartbeat = read_json("firestore-heartbeat.json")
+    worker = read_json("worker-health.json")
+    cycles = worker.get("cycles")
+    at = heartbeat.get("at")
+    checked = worker.get("last_cycle_at")
+    interval = read_json("settings.json").get("interval", 5)
+    if type(interval) is not int or not 1 <= interval <= 3600:
+        interval = 5
+    if (not isinstance(status.get("worker_pid"), int)
+            or worker.get("pid") != status.get("worker_pid") or type(cycles) is not int
+            or type(checked) not in (int, float) or not math.isfinite(checked)
+            or not 0 <= time.time() - checked <= max(300, interval + 120)
+            or heartbeat.get("pid") != status.get("worker_pid")
+            or type(at) not in (int, float) or not math.isfinite(at)
+            or not 0 <= time.time() - at <= 90):
+        if "observation_started" in pending:
+            for key in ("observation_started", "observed_worker_pid", "first_cycle", "last_observed_cycle"):
+                pending.pop(key, None)
+            write_json("restart-confirmation.json", pending)
+        return
+    if (pending.get("observed_worker_pid") != status.get("worker_pid")
+            or cycles < pending.get("last_observed_cycle", cycles)):
+        pending.update(observed_worker_pid=status.get("worker_pid"), first_cycle=cycles,
+                       last_observed_cycle=cycles, observation_started=time.monotonic())
+        write_json("restart-confirmation.json", pending)
+        return
+    cycle_advanced = cycles > pending.get("last_observed_cycle", pending.get("first_cycle", cycles))
+    if cycle_advanced:
+        pending["last_observed_cycle"] = cycles
+        write_json("restart-confirmation.json", pending)
+    if (not cycle_advanced
+            or time.monotonic() - pending["observation_started"] < INSTALLED_OBSERVATION_SECONDS):
+        return
+    write_json("update-status.json", {
+        "state": "complete", "stage": "installed_restart",
+        "request_id": pending.get("request_id"),
+        "version": pending.get("version"), "commit": pending.get("commit"),
+        "at": time.time(), "result": "Installed bootstrap restarted and is healthy",
+    })
+    (RUNTIME / "restart-confirmation.json").unlink(missing_ok=True)
+    logging.info("Installed bootstrap restart confirmed: %s", pending.get("version"))
+
+
+def recover_installed_restart(reason):
+    pending = read_json("restart-confirmation.json")
+    if not pending or ROOT != SOURCE_ROOT:
+        return False
+    backup = RUNTIME / "bootstrap-backup.py"
+    target = SOURCE_ROOT / "run_homelab.py"
+    contents = backup.read_bytes()
+    compile(contents, str(backup), "exec")
+    previous = allowed_release(pending["previous_runtime"])
+    temporary = target.with_name(".run_homelab-recovery.tmp")
+    with temporary.open("wb") as stream:
+        stream.write(contents)
+        stream.flush()
+        os.fsync(stream.fileno())
+    os.chmod(temporary, target.stat().st_mode & 0o777)
+    os.replace(temporary, target)
+    write_json("active-release.json", {"path": str(previous)})
+    write_json("active-bootstrap.json", {
+        "path": str(SOURCE_ROOT), "version": pending.get("previous_bootstrap_version"),
+        "commit": pending.get("previous_bootstrap_commit"),
+    })
+    write_json("rejected-release.json", {"path": pending.get("candidate")})
+    write_json("update-status.json", {
+        "state": "rolled_back", "stage": "installed_restart",
+        "request_id": pending.get("request_id"),
+        "error_code": "INSTALLED_STARTUP_FAILED", "reason": reason,
+        "version": pending.get("version"), "at": time.time(),
+    })
+    (RUNTIME / "restart-confirmation.json").unlink(missing_ok=True)
+    logging.error("INSTALLED_STARTUP_FAILED: %s; restored previous bootstrap", reason)
+    return True
+
+
 def run_supervisor(key_path, release, on_ready=None, handoff_token=None):
     release = allowed_release(release)
     supervisor = release / "runtime_supervisor.py"
@@ -173,6 +280,10 @@ def run_supervisor(key_path, release, on_ready=None, handoff_token=None):
         cwd=release, env=runtime_environment(handoff_token), start_new_session=True,
     )
     started = time.monotonic()
+    configured_interval = read_json("settings.json").get("interval", 5)
+    if type(configured_interval) is not int or not 1 <= configured_interval <= 3600:
+        configured_interval = 5
+    confirmation_timeout = max(STARTUP_TIMEOUT_SECONDS, configured_interval + 600)
     stable_since = None
     stable_key = None
     confirmed = False
@@ -193,8 +304,15 @@ def run_supervisor(key_path, release, on_ready=None, handoff_token=None):
             else:
                 stable_key = None
                 stable_since = None
+            confirm_installed_restart(release, status if is_ready else {})
             if not confirmed and time.monotonic() - started > STARTUP_TIMEOUT_SECONDS:
                 logging.error("Runtime did not complete startup within %ss", STARTUP_TIMEOUT_SECONDS)
+                stop_process(process)
+                break
+            pending_restart = read_json("restart-confirmation.json")
+            if (ROOT == SOURCE_ROOT and pending_restart.get("candidate") == str(release)
+                    and time.monotonic() - started > confirmation_timeout):
+                logging.error("Installed restart failed its heartbeat confirmation deadline")
                 stop_process(process)
                 break
             STOP.wait(1)
@@ -222,7 +340,9 @@ def candidate_ready_callback(token, release, active, previous_bootstrap=None):
             "version": status.get("bootstrap_version"),
         })
         write_json("update-status.json", {
-            "state": "bootstrap_candidate_ready", "version": status.get("runtime_version"),
+            "state": "validating_candidate", "stage": "candidate_validation",
+            "request_id": read_json("pending-bootstrap-update.json").get("request_id"),
+            "version": status.get("runtime_version"),
             "bootstrap_version": status.get("bootstrap_version"),
             "commit": status.get("runtime_commit"), "at": time.time(),
         })
@@ -246,6 +366,18 @@ def run_locked(key_path, initial_release=None, handoff_token=None, previous_boot
             saved_path = read_json("active-release.json").get("path", str(SOURCE_ROOT))
             current = {"path": str(release), "previous": saved_path}
         first = False
+        restart_pending = read_json("restart-confirmation.json")
+        if (ROOT == SOURCE_ROOT and restart_pending
+                and restart_pending.get("candidate") != str(release)):
+            write_json("update-status.json", {
+                "state": "failed", "stage": "installed_restart",
+                "error_code": "RESTART_TARGET_MISMATCH",
+                "reason": "Selected recovery runtime differs from the pending update",
+                "version": restart_pending.get("version"),
+                "request_id": restart_pending.get("request_id"), "at": time.time(),
+            })
+            (RUNTIME / "restart-confirmation.json").unlink(missing_ok=True)
+            logging.error("RESTART_TARGET_MISMATCH: keeping recovered runtime %s", release)
         callback = candidate_ready_callback(
             token, release, current, previous_bootstrap
         ) if token else None
@@ -256,6 +388,10 @@ def run_locked(key_path, initial_release=None, handoff_token=None, previous_boot
             )
         except Exception:
             logging.exception("Could not start managed runtime from %s", release)
+            pending_restart = read_json("restart-confirmation.json")
+            if ROOT == SOURCE_ROOT and pending_restart.get("candidate") == str(release):
+                if recover_installed_restart("Could not start installed runtime"):
+                    os.execv(sys.executable, [sys.executable, str(SOURCE_ROOT / "run_homelab.py"), str(key_path)])
             if not token:
                 restore_previous(current, release, "Runtime could not start")
             return "failed", {"release": str(release), "reason": "Runtime could not start"}
@@ -264,6 +400,10 @@ def run_locked(key_path, initial_release=None, handoff_token=None, previous_boot
             token = None
         if STOP.is_set():
             return "stopped", {}
+        pending_restart = read_json("restart-confirmation.json")
+        if ROOT == SOURCE_ROOT and pending_restart.get("candidate") == str(release):
+            if recover_installed_restart("Runtime exited or did not confirm its heartbeat"):
+                os.execv(sys.executable, [sys.executable, str(SOURCE_ROOT / "run_homelab.py"), str(key_path)])
         if return_code == RUNTIME_UPDATE_EXIT:
             restart_failures = 0
             continue
@@ -274,7 +414,9 @@ def run_locked(key_path, initial_release=None, handoff_token=None, previous_boot
                 "release": str(release), "reason": "Candidate failed before the handoff readiness check",
             }
         runtime_seconds = time.monotonic() - supervisor_started
-        if runtime_seconds >= 300:
+        # A stalled supervisor may take many minutes to reach its failure limit.
+        # Elapsed time alone must not erase repeated abnormal-exit history.
+        if return_code == 0 and runtime_seconds >= 300:
             restart_failures = 0
         if not confirmed:
             if restore_previous(current, release, "Runtime failed its startup readiness window"):
@@ -290,6 +432,7 @@ def run_locked(key_path, initial_release=None, handoff_token=None, previous_boot
 
 
 def rollback_bootstrap_transition(candidate, reason):
+    failure = read_json("update-status.json")
     pending = read_json("pending-bootstrap-update.json")
     previous_runtime = pending.get("previous_runtime")
     previous_bootstrap = pending.get("previous_bootstrap")
@@ -306,7 +449,11 @@ def rollback_bootstrap_transition(candidate, reason):
     write_json("rejected-release.json", {"path": str(candidate)})
     write_json("update-status.json", {
         "state": "rolled_back", "failed_release": str(candidate),
-        "reason": reason, "at": time.time(),
+        "reason": failure.get("reason", reason),
+        "error_code": failure.get("error_code", "UPDATE_HELPER_FAILED"),
+        "stage": failure.get("stage", "candidate_validation"),
+        "version": failure.get("version"), "request_id": failure.get("request_id"),
+        "at": time.time(),
     })
     (RUNTIME / "pending-bootstrap-update.json").unlink(missing_ok=True)
 
@@ -441,6 +588,17 @@ def main():
             STOP.wait(30)
     if STOP.is_set():
         return 0
+    pending_restart = read_json("restart-confirmation.json")
+    if ROOT == SOURCE_ROOT and pending_restart:
+        for key in ("observation_started", "observed_worker_pid", "first_cycle", "last_observed_cycle"):
+            pending_restart.pop(key, None)
+        configured_interval = read_json("settings.json").get("interval", 5)
+        if type(configured_interval) is not int or not 1 <= configured_interval <= 3600:
+            configured_interval = 5
+        pending_restart.update(validation_started_at=time.time(),
+                               deadline=time.time() + max(STARTUP_TIMEOUT_SECONDS, configured_interval + 600))
+        write_json("restart-confirmation.json", pending_restart)
+        logging.info("Checking installed restart for %s", pending_restart.get("version"))
     return run_bootstrap_loop(args, key_path, parser)
 
 

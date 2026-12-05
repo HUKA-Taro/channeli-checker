@@ -17,6 +17,8 @@ LOCK = threading.RLock()
 FEEDS = {"notices", "placement_company", "internship_company"}
 _AUDIT_LOG_NAME = "checker"
 COMMAND_LEASE_SECONDS = 600
+MAX_LOG_SOURCE_BYTES = 16 * 1024 * 1024
+MAX_LOG_ARCHIVE_BYTES = 8 * 1024 * 1024
 IST = timezone(timedelta(hours=5, minutes=30))
 LOG_TIMESTAMP = re.compile(rb"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2},\d{3})( IST)?(?: |$)")
 FIRESTORE_TIMESTAMP_FIELDS = {
@@ -380,12 +382,21 @@ def process_commands(client):
                 retention_cutoff = time.time() - 7 * 86400
                 today = datetime.now(IST).date().isoformat()
                 archive = io.BytesIO()
+                source_bytes = 0
                 with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as z:
                     used_names = set()
                     for path in files:
                         if not path.is_file() or path.stat().st_mtime < retention_cutoff:
                             continue
-                        data = path.read_bytes()
+                        remaining = MAX_LOG_SOURCE_BYTES - source_bytes
+                        if path.stat().st_size > remaining:
+                            raise ValueError("Log export exceeds the 16 MiB source limit; collect logs on the host instead")
+                        # Bound the read even if an active file grows after stat().
+                        with path.open("rb") as source:
+                            data = source.read(remaining + 1)
+                        source_bytes += len(data)
+                        if source_bytes > MAX_LOG_SOURCE_BYTES:
+                            raise ValueError("Log export exceeds the 16 MiB source limit; collect logs on the host instead")
                         if mode == "recent":
                             data = _recent_log_tail(data, cutoff)
                             if not data:
@@ -399,6 +410,10 @@ def process_commands(client):
                             archive_name = f"{base}_{suffix}{extension}"
                         used_names.add(archive_name)
                         z.writestr(archive_name, data)
+                        if archive.tell() > MAX_LOG_ARCHIVE_BYTES:
+                            raise ValueError("Log export exceeds the 8 MiB archive limit; collect logs on the host instead")
+                if archive.tell() > MAX_LOG_ARCHIVE_BYTES:
+                    raise ValueError("Log export exceeds the 8 MiB archive limit; collect logs on the host instead")
                 encoded = base64.b64encode(archive.getvalue()).decode("ascii")
                 chunks = [encoded[i:i+400000] for i in range(0, len(encoded), 400000)]
                 chunk_ref = ref.collection("chunks")

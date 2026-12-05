@@ -25,6 +25,7 @@ RUNTIME_UPDATE_EXIT = 75
 BOOTSTRAP_UPDATE_EXIT = 76
 WORKER_STARTUP_TIMEOUT = 900
 WORKER_STABLE_SECONDS = 30
+WORKER_RECOVERY_SECONDS = 300
 WORKER_HEALTH_GRACE_SECONDS = 120
 MIN_WORKER_HEALTH_AGE_SECONDS = 300
 
@@ -159,6 +160,7 @@ def stage_update(current, trigger="hourly", request_id=None):
             "previous_bootstrap_version": old_bootstrap["version"],
             "previous_bootstrap_commit": old_bootstrap["commit"],
             "version": tag, "commit": target, "requested_at": time.time(),
+            "request_id": request_id,
         }
         write_json("pending-bootstrap-update.json", pending)
         progress("bootstrap_handoff_pending", version=tag, commit=target,
@@ -222,6 +224,7 @@ def main():
     startup = time.monotonic()
     stable_since = None
     ready_worker_pid = None
+    observed_worker_cycle = None
     try:
         while not stop.is_set():
             if worker is None or worker.poll() is not None:
@@ -265,16 +268,27 @@ def main():
                 logging.error("Worker health is stale; restarting the polling worker")
                 stop_worker(worker)
                 worker = None
+                failures += 1
+                if failures >= 5:
+                    logging.error("Worker stalled repeatedly; allowing bootstrap recovery")
+                    return 1
                 stable_since = None
                 ready_worker_pid = None
                 startup = time.monotonic()
                 continue
             if worker_ready:
+                cycle_advanced = (
+                    ready_worker_pid == worker.pid and observed_worker_cycle is not None
+                    and health["cycles"] > observed_worker_cycle
+                )
+                observed_worker_cycle = health["cycles"]
                 if stable_since is None or ready_worker_pid != worker.pid:
                     stable_since = time.monotonic()
                     ready_worker_pid = worker.pid
                 if time.monotonic() - stable_since >= WORKER_STABLE_SECONDS:
-                    failures = 0
+                    if (cycle_advanced
+                            and time.monotonic() - stable_since >= WORKER_RECOVERY_SECONDS):
+                        failures = 0
                     ready = read_json("supervisor-ready.json")
                     if ready.get("pid") != os.getpid() or ready.get("worker_pid") != worker.pid:
                         write_json("supervisor-ready.json", {
@@ -306,6 +320,10 @@ def main():
             handoff_pending = bool(
                 handoff_token and (RUNTIME / "bootstrap-transition.json").is_file()
             )
+            restart_pending = read_json("restart-confirmation.json")
+            handoff_pending = handoff_pending or restart_pending.get("candidate") == str(ROOT)
+            if handoff_pending:
+                next_update = time.monotonic() + 3600
             if (requested and not handoff_pending and stable_since is not None
                     and time.monotonic() - stable_since >= WORKER_STABLE_SECONDS):
                 marker.unlink(missing_ok=True)

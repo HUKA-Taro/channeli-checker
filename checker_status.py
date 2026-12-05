@@ -4,6 +4,7 @@ import argparse
 from datetime import datetime, timedelta, timezone
 import json
 import logging
+import os
 from pathlib import Path
 import time
 from uuid import uuid4
@@ -55,26 +56,49 @@ def mailbox_until_available(key_path, database, stop, service):
 
 
 def publish_heartbeat(client, host_id, feed_state):
+    from runtime_control import settings
+
+    config = settings()
+    freshness = timedelta(seconds=max(HOST_TTL.total_seconds(), config["interval"] + 120))
+    feed_state = feed_state if isinstance(feed_state, dict) else {}
     roster = client.document("checker_status/hosts")
     public = client.document("checker_status/public")
     for _ in range(3):
         previous = roster.get(**RPC_OPTIONS)
         entries = (previous.to_dict() or {}).get("hosts", {})
+        entries = entries if isinstance(entries, dict) else {}
         # Compare against Firestore's read time to avoid host clock drift.
         current = previous.read_time
-        hosts = {
-            key: entry for key, entry in entries.items()
-            if isinstance(entry.get("expires_at"), datetime) and entry["expires_at"] > current
-        }
+        hosts = {}
+        for key, entry in entries.items():
+            if not isinstance(entry, dict):
+                continue
+            expiry = entry.get("expires_at")
+            feeds = entry.get("feeds")
+            if (not isinstance(expiry, datetime) or expiry.tzinfo is None
+                    or expiry <= current or not isinstance(feeds, dict)):
+                continue
+            hosts[key] = {"expires_at": expiry, "feeds": {
+                name: feeds.get(name) is True for name in FEED_NAMES
+            }}
         local_now = datetime.now(timezone.utc)
         health = {}
         for name in FEED_NAMES:
             feed = feed_state.get(name, {})
+            feed = feed if isinstance(feed, dict) else {}
             checked = feed.get("checked_at")
-            health[name] = bool(
-                checked and not feed.get("retry_count")
-                and local_now - datetime.fromisoformat(checked) < HOST_TTL
-            )
+            try:
+                checked = datetime.fromisoformat(checked) if isinstance(checked, str) else checked
+                if not isinstance(checked, datetime):
+                    raise ValueError("Missing feed timestamp")
+                if checked.tzinfo is None:
+                    checked = checked.replace(tzinfo=timezone.utc)
+                health[name] = bool(
+                    config["feeds"].get(name, True) and not feed.get("retry_count")
+                    and timedelta(0) <= local_now - checked < freshness
+                )
+            except (TypeError, ValueError, OverflowError):
+                health[name] = False
         hosts[host_id] = {"expires_at": current + HOST_TTL, "feeds": health}
         combined = {
             name: any(entry["feeds"].get(name) for entry in hosts.values())
@@ -91,11 +115,12 @@ def publish_heartbeat(client, host_id, feed_state):
         batch.set(public, {"updated_at": SERVER_TIMESTAMP, **combined})
         try:
             batch.commit(**RPC_OPTIONS)
-            return
+            return True
         except (AlreadyExists, FailedPrecondition):
             # Another checker published first. Merge again from its revision.
             continue
     logging.warning("Heartbeat contention; will retry on the next cycle")
+    return False
 
 
 def publish_app_versions(key_path, database, stop):
@@ -136,7 +161,9 @@ def respond(key_path, database, snapshot, stop, homelab=None):
             next_heartbeat = time.monotonic() + 30
             try:
                 state = json.loads(snapshot.data or b'{"feeds": {}}')
-                publish_heartbeat(client, host_id, state["feeds"])
+                if publish_heartbeat(client, host_id, state["feeds"]):
+                    from runtime_control import write_json
+                    write_json("firestore-heartbeat.json", {"pid": os.getpid(), "at": time.time()})
             except Exception as error:
                 logging.warning("Public heartbeat unavailable: %s", type(error).__name__)
         try:
@@ -184,7 +211,46 @@ def respond(key_path, database, snapshot, stop, homelab=None):
             logging.warning("Status mailbox unavailable: %s", type(error).__name__)
         if homelab is not None:
             respond_to_update(client, *homelab)
+            publish_update_progress(client)
         stop.wait(POLL_SECONDS)
+
+
+def publish_update_progress(client):
+    """Mirror durable update outcomes after the request acknowledgement."""
+    from runtime_control import firestore_timestamp_fields, read_json
+
+    progress = firestore_timestamp_fields(read_json("update-status.json"))
+    if not progress.get("state"):
+        return
+    ref = mailbox_ref(client, "update")
+    try:
+        snapshot = ref.get(**RPC_OPTIONS)
+        current = snapshot.to_dict() or {}
+        # Leave new requests untouched until their acknowledgement is committed.
+        if not snapshot.exists or current.get("state") in {"pending", "running"}:
+            return
+        request_id = progress.get("request_id")
+        if request_id and request_id != current.get("request_id"):
+            return
+        requested, checked = current.get("requested_at"), progress.get("at")
+        if (isinstance(requested, datetime) and isinstance(checked, datetime)
+                and checked < requested):
+            return
+        fields = {
+            "update_status": progress,
+            "update_state": progress["state"],
+            "error_code": progress.get("error_code"),
+        }
+        if all(current.get(key) == value for key, value in fields.items()):
+            return
+        fields["progress_updated_at"] = SERVER_TIMESTAMP
+        ref.update(fields, option=client.write_option(last_update_time=snapshot.update_time),
+                   **RPC_OPTIONS)
+    except FailedPrecondition:
+        # A newer admin request won the race; the next pass will re-read it.
+        pass
+    except Exception as error:
+        logging.warning("Update progress mailbox unavailable: %s", type(error).__name__)
 
 
 def respond_to_update(client, version, commit):

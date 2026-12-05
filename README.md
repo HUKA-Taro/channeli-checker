@@ -163,6 +163,55 @@ The Home Lab normally checks the mailbox about every 15 seconds. Use `--version`
 
 ## How managed updates work
 
+The installed bootstrap uses only Python's standard library, because promotion
+updates the fixed `run_homelab.py` file while adjacent checkout modules may still
+be older. Before promotion is committed, a separate process loads the installed
+launcher and initializes its logging from that directory. If this probe fails,
+the previous launcher is restored. This probe does not simulate Docker itself.
+
+Bootstrap candidates receive a short 30-second health observation after readiness.
+The same worker must advance its poll cycles and keep publishing fresh Firestore
+heartbeats. Health loss or a worker restart resets the observation window. Slow
+configured polling intervals extend the deadline to allow another real cycle.
+Feed availability remains separate from process health; an upstream outage alone
+does not prove the candidate code is broken.
+
+After promotion, `restart-confirmation.json` persists the target version and
+recovery information across Docker's restart. The installed bootstrap confirms
+completion only after five continuous healthy minutes of installed runtime
+readiness, further cycle progress, and fresh Firestore heartbeats. A worker
+restart or loss of health resets this observation window. Its confirmation timeout starts at actual startup,
+so time spent with the container stopped does not consume the recovery window.
+If startup fails or confirmation times out, the launcher backup and previous
+runtime are restored and the fixed launcher is re-executed inside the container.
+
+The update mailbox keeps its initial command acknowledgement and exposes live
+progress separately in `update_state` and `update_status`. States include
+`validating_candidate`, `awaiting_restart_confirmation`, `complete`, `failed`,
+and `rolled_back`. Failures include a stage, timestamp, readable reason, and
+`error_code` such as `CANDIDATE_HEALTH_TIMEOUT`, `CANDIDATE_EXITED`, or
+`INSTALLED_STARTUP_FAILED`. Status sync retries while a worker is running.
+If the entire container stays stopped, it cannot publish another result; its
+last progress record remains visible until recovery.
+
+Docker must restart the fixed service command after a successful exit (code 0),
+as well as after a failure. Check the actual container entrypoint and restart
+policy before recovering a stopped deployment. Preserve the Firebase key and
+`.local-checker`; deleting them loses settings, snapshots, and rollback metadata.
+For a deployment already failing to start with the old logging import error,
+the fixed launcher must first be installed at the actual Docker entrypoint path;
+publishing a release alone cannot repair a stopped updater.
+
+Remote log exports reject more than 16 MiB of retained source logs or an 8 MiB
+ZIP, with an explicit failed-command response. Larger archives require host-side
+collection. This bounds memory use and avoids uploading a partial archive.
+
+Update preparation currently runs synchronously: Git and dependency installation
+can delay worker supervision until their bounded operations return. Release
+worktrees and dependency environments are retained, so host disk space still
+needs monitoring. Process readiness proves polling-loop progress; upstream feed
+availability and push acceptance must be checked separately after recovery.
+
 The Home Lab has three cooperating processes:
 
 1. **Bootstrap — `run_homelab.py`:** owns the single-instance lock and starts or restarts the active runtime.
