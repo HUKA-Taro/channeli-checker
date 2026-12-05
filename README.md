@@ -154,12 +154,12 @@ Feed names are `notices`, `placement_company`, and `internship_company`. Turning
 # Restart only the polling worker (the bootstrap and supervisor stay up)
 & $python .\checker_status.py --key $key --restart-worker
 
-# Download the latest log tails, or the retained seven-day logs
+# Download timestamp-filtered last-12-hour logs, or the retained seven-day logs
 & $python .\checker_status.py --key $key --logs recent
 & $python .\checker_status.py --key $key --logs all --output .\checker-logs-7-days.zip
 ```
 
-The Home Lab normally checks the mailbox about every 15 seconds. Use `--version` to inspect its version and feed health; use `--stats` for settings, counters, uptime, and update progress; use `--logs` when you need diagnostic detail. Activity and audit logs rotate daily and retain about seven days. ZIP entries use names such as `checker_YYYY-MM-DD.log` and `checker_audit_YYYY-MM-DD.log`, so VS Code recognizes them as logs. Audit logs record remote command IDs and outcomes, polling setting changes, app-version policy checks (normally every five minutes, with longer waits when GitHub rate-limits requests), and hourly or requested Checker update checks. They record event details and changed values, not request payloads, Firebase keys, or authorization headers.
+The Home Lab normally checks the mailbox about every 15 seconds. Use `--version` to inspect its version and feed health; use `--stats` for settings, counters, uptime, and update progress; use `--logs` when you need diagnostic detail. `recent` filters timestamped records across active and rotated files to the last 12 hours; `all` includes retained files from the last seven days. New activity, audit, supervisor, and bootstrap log timestamps and daily rotation dates use IST. ZIP entries use names such as `checker_YYYY-MM-DD.log` and `checker_audit_YYYY-MM-DD.log`, so VS Code recognizes them as logs. Firestore stores timestamps as timezone-independent instants; its Console displays them in the viewer's timezone (UTC+05:30 in the current setup). Keep these fields as native timestamps so expiry and age comparisons continue to work. Audit logs record remote command IDs and outcomes, polling setting changes, app-version policy checks (normally every five minutes, with longer waits when GitHub rate-limits requests), and hourly or requested Checker update checks. They record event details and changed values, not request payloads, Firebase keys, or authorization headers.
 
 ## How managed updates work
 

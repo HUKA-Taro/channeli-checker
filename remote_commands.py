@@ -8,6 +8,13 @@ from uuid import uuid4
 from google.cloud.firestore import SERVER_TIMESTAMP
 
 
+def json_value(value):
+    if isinstance(value, datetime):
+        ist = timezone(timedelta(hours=5, minutes=30))
+        return value.astimezone(ist).isoformat(timespec="seconds") + " IST"
+    raise TypeError(f"Cannot serialize {type(value).__name__}")
+
+
 def execute(client, args):
     options = {"timeout": 5, "retry": None}
     request_id = uuid4().hex
@@ -72,7 +79,7 @@ def execute(client, args):
                 ref.update({"downloaded_at": SERVER_TIMESTAMP, "chunks_available": False}, **options)
                 print(f"Saved private log archive: {path.resolve()}")
             else:
-                print(json.dumps(result, indent=2))
+                print(json.dumps(result, indent=2, default=json_value))
             return 0
         if data.get("state") in {"failed", "expired"}:
             raise ValueError(data.get("error", data["state"]))

@@ -1,11 +1,12 @@
 """Persistent local controls, statistics, rotating logs and private command exports."""
-from datetime import datetime, timezone, timedelta
+from datetime import datetime, timezone, timedelta, time as datetime_time
 from logging.handlers import TimedRotatingFileHandler
 from pathlib import Path
 import base64
 import json
 import logging
 import os
+import re
 import threading
 import time
 import zipfile
@@ -16,6 +17,91 @@ LOCK = threading.RLock()
 FEEDS = {"notices", "placement_company", "internship_company"}
 _AUDIT_LOG_NAME = "checker"
 COMMAND_LEASE_SECONDS = 600
+IST = timezone(timedelta(hours=5, minutes=30))
+LOG_TIMESTAMP = re.compile(rb"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2},\d{3})( IST)?(?: |$)")
+FIRESTORE_TIMESTAMP_FIELDS = {
+    "at", "updated_at", "created_at", "expires_at", "requested_at",
+    "responded_at", "started_at", "completed_at", "downloaded_at",
+    "cleared_at", "expired_at", "last_started_at", "last_cycle_at",
+    "checked_at", "retry_until", "last_success", "last_failure",
+    "last_push_accepted",
+}
+
+
+def firestore_timestamp_fields(value, field=None):
+    """Store response timestamps as native instants so Firebase renders locally."""
+    if isinstance(value, dict):
+        return {key: firestore_timestamp_fields(item, key) for key, item in value.items()}
+    if isinstance(value, list):
+        return [firestore_timestamp_fields(item) for item in value]
+    if field not in FIRESTORE_TIMESTAMP_FIELDS:
+        return value
+    if isinstance(value, datetime):
+        return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+    if isinstance(value, (int, float)) and field in {"at", "started_at"}:
+        try:
+            return datetime.fromtimestamp(value, timezone.utc)
+        except (OSError, OverflowError, ValueError):
+            return value
+    if isinstance(value, str):
+        try:
+            parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        except ValueError:
+            return value
+        return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+    return value
+
+
+class ISTTimedRotatingFileHandler(TimedRotatingFileHandler):
+    """Rotate at midnight IST and use the IST date in the archive suffix."""
+
+    def computeRollover(self, currentTime):
+        current = datetime.fromtimestamp(currentTime, IST)
+        midnight = datetime.combine(current.date() + timedelta(days=1), datetime_time.min, tzinfo=IST)
+        return int(midnight.timestamp())
+
+    def doRollover(self):
+        if self.stream:
+            self.stream.close()
+            self.stream = None
+        rotated_at = datetime.fromtimestamp(self.rolloverAt - 1, IST)
+        destination = self.baseFilename + "." + rotated_at.strftime(self.suffix)
+        if os.path.exists(destination):
+            os.remove(destination)
+        if os.path.exists(self.baseFilename):
+            os.rename(self.baseFilename, destination)
+        if self.backupCount > 0:
+            for path in self.getFilesToDelete():
+                os.remove(path)
+        if not self.delay:
+            self.stream = self._open()
+        self.rolloverAt = self.computeRollover(int(time.time()))
+
+
+class ISTFormatter(logging.Formatter):
+    converter = staticmethod(lambda timestamp: datetime.fromtimestamp(timestamp, IST).timetuple())
+
+    def formatTime(self, record, datefmt=None):
+        stamp = datetime.fromtimestamp(record.created, IST)
+        return stamp.strftime(datefmt or "%Y-%m-%d %H:%M:%S,%f")[:-3] + " IST"
+
+
+def _recent_log_tail(data, cutoff):
+    """Keep complete timestamped records whose start is in the last 12 hours."""
+    kept = []
+    include_record = False
+    for line in data.splitlines():
+        match = LOG_TIMESTAMP.match(line)
+        if match:
+            try:
+                zone = IST if match.group(2) else timezone.utc
+                timestamp = datetime.strptime(match.group(1).decode("ascii"), "%Y-%m-%d %H:%M:%S,%f").replace(tzinfo=zone)
+                include_record = timestamp >= cutoff
+            except ValueError:
+                include_record = False
+        if include_record:
+            kept.append(line)
+    return b"\n".join(kept)
 
 def read_json(name, default=None):
     try:
@@ -82,8 +168,8 @@ def configure_logging(name="checker"):
     root = logging.getLogger()
     root.setLevel(logging.INFO)
     if not any(isinstance(h, TimedRotatingFileHandler) for h in root.handlers):
-        handler = TimedRotatingFileHandler(RUNTIME / f"{name}.log", when="midnight", backupCount=7, utc=True, encoding="utf-8")
-        handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
+        handler = ISTTimedRotatingFileHandler(RUNTIME / f"{name}.log", when="midnight", backupCount=7, utc=True, encoding="utf-8")
+        handler.setFormatter(ISTFormatter("%(asctime)s %(levelname)s %(message)s"))
         root.addHandler(handler)
     global _AUDIT_LOG_NAME
     _AUDIT_LOG_NAME = name
@@ -110,11 +196,11 @@ def _configure_audit_logging(name):
             audit.removeHandler(handler)
             handler.close()
     if matching is None:
-        handler = TimedRotatingFileHandler(
+        handler = ISTTimedRotatingFileHandler(
             RUNTIME / audit_name, when="midnight", backupCount=7,
             utc=True, encoding="utf-8",
         )
-        handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
+        handler.setFormatter(ISTFormatter("%(asctime)s %(levelname)s %(message)s"))
         audit.addHandler(handler)
 
 
@@ -290,22 +376,20 @@ def process_commands(client):
                     *RUNTIME.glob("bootstrap.log*"),
                     *RUNTIME.glob("audit*.log*"),
                 ])
-                cutoff = time.time() - 7 * 86400
-                today = datetime.now(timezone.utc).date().isoformat()
+                cutoff = datetime.now(IST) - timedelta(hours=12)
+                retention_cutoff = time.time() - 7 * 86400
+                today = datetime.now(IST).date().isoformat()
                 archive = io.BytesIO()
                 with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as z:
                     used_names = set()
                     for path in files:
-                        if not path.is_file() or path.stat().st_mtime < cutoff:
-                            continue
-                        if mode == "recent" and path.name not in {
-                            "checker.log", "supervisor.log", "bootstrap.log",
-                            "audit.log", "audit-supervisor.log", "audit-bootstrap.log",
-                        }:
+                        if not path.is_file() or path.stat().st_mtime < retention_cutoff:
                             continue
                         data = path.read_bytes()
                         if mode == "recent":
-                            data = b"\n".join(data.splitlines()[-300:])
+                            data = _recent_log_tail(data, cutoff)
+                            if not data:
+                                continue
                         archive_name = _archive_log_name(path, today)
                         if archive_name in used_names:
                             base, extension = archive_name[:-4], archive_name[-4:]
@@ -328,7 +412,11 @@ def process_commands(client):
                 result = {"chunks": len(chunks), "format": "zip/base64", "range": mode}
             else:
                 raise ValueError("Unknown command")
-            completion = {"state": "complete", "result": result, "completed_at": SERVER_TIMESTAMP}
+            completion = {
+                "state": "complete",
+                "result": firestore_timestamp_fields(result),
+                "completed_at": SERVER_TIMESTAMP,
+            }
             if action == "logs":
                 completion["chunks_available"] = True
             ref.update(completion, option=client.write_option(last_update_time=running_write.update_time), **options)

@@ -15,6 +15,7 @@ from datetime import datetime, timedelta, timezone
 from email.message import Message
 from urllib.error import HTTPError
 import zipfile
+from types import SimpleNamespace
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import app_versions
 import checker_status
@@ -485,6 +486,42 @@ class RuntimeTests(unittest.TestCase):
             control._archive_log_name(Path("checker.log.2026-12-03"), "2026-12-04"),
             "checker_2026-12-03.log",
         )
+    def test_recent_filter_understands_ist_and_legacy_utc_lines(self):
+        cutoff = datetime(2026, 12, 4, 12, 0, tzinfo=control.IST)
+        data = (
+            b"2026-12-04 05:00:00,000 INFO legacy UTC before window\n"
+            b"2026-12-04 12:00:00,000 IST INFO at IST cutoff\n"
+            b"2026-12-04 12:00:01,000 IST INFO within window\n"
+            b"Traceback continuation\n"
+        )
+        result = control._recent_log_tail(data, cutoff)
+        self.assertNotIn(b"legacy UTC before window", result)
+        self.assertIn(b"at IST cutoff", result)
+        self.assertIn(b"Traceback continuation", result)
+    def test_firestore_command_results_use_native_instants(self):
+        result = control.firestore_timestamp_fields({
+            "feeds": {"notices": {"last_success": "2026-12-04T10:00:00+00:00"}},
+            "update_status": {"at": 1796385600.0},
+            "note": "leave ordinary strings unchanged",
+        })
+        self.assertEqual(result["feeds"]["notices"]["last_success"].tzinfo, timezone.utc)
+        self.assertIsInstance(result["update_status"]["at"], datetime)
+        self.assertEqual(result["update_status"]["at"].tzinfo, timezone.utc)
+        self.assertEqual(result["note"], "leave ordinary strings unchanged")
+    def test_log_formatter_and_rotation_use_ist_midnight(self):
+        instant = datetime(2026, 12, 4, 18, 29, 59, tzinfo=timezone.utc).timestamp()
+        record = SimpleNamespace(created=instant)
+        formatter = control.ISTFormatter("%(asctime)s")
+        self.assertEqual(formatter.formatTime(record), "2026-12-04 23:59:59,000 IST")
+        handler = control.ISTTimedRotatingFileHandler(
+            self.root / "timezone.log", when="midnight", utc=True,
+            backupCount=2, encoding="utf-8",
+        )
+        try:
+            rollover = datetime.fromtimestamp(handler.computeRollover(instant), timezone.utc)
+            self.assertEqual(rollover, datetime(2026, 12, 4, 18, 30, tzinfo=timezone.utc))
+        finally:
+            handler.close()
         self.assertEqual(
             control._archive_log_name(Path("audit-supervisor.log"), "2026-12-04"),
             "checker_audit-supervisor_2026-12-04.log",
@@ -497,12 +534,17 @@ class RuntimeTests(unittest.TestCase):
             "requested_at": request_time, "action": "logs", "range": mode,
             "previous_chunks": 0,
         })
-        (self.root / "checker.log").write_bytes(b"active main\n")
-        (self.root / "checker.log.2026-12-03").write_bytes(b"rotated main\n")
-        (self.root / "supervisor.log").write_bytes(b"active supervisor\n")
-        (self.root / "bootstrap.log").write_bytes(b"active bootstrap\n")
-        (self.root / "audit.log").write_bytes(b"previous audit\n")
-        (self.root / "audit-supervisor.log").write_bytes(b"active supervisor audit\n")
+        now = datetime.now(control.IST)
+        yesterday = (now.date() - timedelta(days=1)).isoformat()
+        recent = now.strftime("%Y-%m-%d %H:%M:%S,%f")[:-3]
+        stale = (now - timedelta(hours=13)).strftime("%Y-%m-%d %H:%M:%S,%f")[:-3]
+        (self.root / "checker.log").write_text(
+            f"{stale} IST INFO outside recent window\n{recent} IST INFO active main\n")
+        (self.root / f"checker.log.{yesterday}").write_text(f"{recent} IST INFO rotated main\n")
+        (self.root / "supervisor.log").write_text(f"{recent} IST INFO active supervisor\n")
+        (self.root / "bootstrap.log").write_text(f"{recent} IST INFO active bootstrap\n")
+        (self.root / "audit.log").write_text(f"{recent} IST INFO previous audit\n")
+        (self.root / "audit-supervisor.log").write_text(f"{recent} IST INFO active supervisor audit\n")
         stale = self.root / "checker.log.2026-11-20"
         stale.write_bytes(b"outside retention\n")
         os.utime(stale, (datetime.now().timestamp() - 8 * 86400,) * 2)
@@ -518,21 +560,27 @@ class RuntimeTests(unittest.TestCase):
         return log_ref.data, base64.b64decode(encoded)
     def test_recent_export_contains_active_dated_logs_and_audit_only(self):
         _, archive = self._download_mock_export("recent")
-        today = datetime.now(timezone.utc).date().isoformat()
+        today = datetime.now(control.IST).date().isoformat()
+        yesterday = (datetime.now(control.IST).date() - timedelta(days=1)).isoformat()
         with zipfile.ZipFile(__import__("io").BytesIO(archive)) as bundle:
             names = set(bundle.namelist())
         self.assertIn(f"checker_{today}.log", names)
         self.assertIn(f"checker_supervisor_{today}.log", names)
         self.assertIn(f"checker_audit_{today}.log", names)
         self.assertIn(f"checker_audit-supervisor_{today}.log", names)
-        self.assertNotIn("checker_2026-12-03.log", names)
+        self.assertIn(f"checker_{yesterday}.log", names)
         self.assertNotIn("checker_2026-11-20.log", names)
+        with zipfile.ZipFile(__import__("io").BytesIO(archive)) as bundle:
+            self.assertIn(b"active main", bundle.read(f"checker_{today}.log"))
+            self.assertNotIn(b"outside recent window", bundle.read(f"checker_{today}.log"))
+            self.assertIn(b"rotated main", bundle.read(f"checker_{yesterday}.log"))
     def test_seven_day_export_contains_rotated_logs_and_excludes_expired_files(self):
         _, archive = self._download_mock_export("all")
-        today = datetime.now(timezone.utc).date().isoformat()
+        today = datetime.now(control.IST).date().isoformat()
         with zipfile.ZipFile(__import__("io").BytesIO(archive)) as bundle:
             names = set(bundle.namelist())
-            self.assertEqual(bundle.read("checker_2026-12-03.log"), b"rotated main\n")
+            yesterday = (datetime.now(control.IST).date() - timedelta(days=1)).isoformat()
+            self.assertIn(b"rotated main", bundle.read(f"checker_{yesterday}.log"))
         self.assertIn(f"checker_bootstrap_{today}.log", names)
         self.assertIn(f"checker_audit-supervisor_{today}.log", names)
         self.assertNotIn("checker_2026-11-20.log", names)

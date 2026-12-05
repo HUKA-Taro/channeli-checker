@@ -4,7 +4,6 @@ import argparse
 import fcntl
 import json
 import logging
-from logging.handlers import TimedRotatingFileHandler
 import os
 from pathlib import Path
 import signal
@@ -86,15 +85,17 @@ def active_record(fallback=None):
 
 
 def configure_bootstrap_logging():
+    from runtime_control import ISTFormatter, ISTTimedRotatingFileHandler
+
     RUNTIME.mkdir(mode=0o700, parents=True, exist_ok=True)
     logger = logging.getLogger()
     logger.setLevel(logging.INFO)
     if not logger.handlers:
-        handler = TimedRotatingFileHandler(
+        handler = ISTTimedRotatingFileHandler(
             RUNTIME / "bootstrap.log", when="midnight", backupCount=7,
             utc=True, encoding="utf-8",
         )
-        handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
+        handler.setFormatter(ISTFormatter("%(asctime)s %(levelname)s %(message)s"))
         logger.addHandler(handler)
 
 

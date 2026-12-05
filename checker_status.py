@@ -157,7 +157,10 @@ def respond(key_path, database, snapshot, stop, homelab=None):
                     }
                     for name in FEED_NAMES
                 }
-                response = {"state": "complete", "responded_at": SERVER_TIMESTAMP, "feeds": feeds}
+                from runtime_control import firestore_timestamp_fields
+                response = firestore_timestamp_fields({
+                    "state": "complete", "responded_at": SERVER_TIMESTAMP, "feeds": feeds,
+                })
                 if homelab is not None:
                     from runtime_control import read_json
                     runtime = read_json("runtime.json")
@@ -166,7 +169,7 @@ def respond(key_path, database, snapshot, stop, homelab=None):
                         "commit": runtime.get("runtime_commit", homelab[1]),
                         "bootstrap_version": runtime.get("bootstrap_version", "unknown"),
                         "bootstrap_commit": runtime.get("bootstrap_commit", "unknown"),
-                        "update_status": read_json("update-status.json"),
+                        "update_status": firestore_timestamp_fields(read_json("update-status.json")),
                         "managed": __import__("os").environ.get("CHECKER_MANAGED") == "1",
                     })
                 ref.update(
@@ -197,7 +200,8 @@ def respond_to_update(client, version, commit):
             return
         from runtime_control import RUNTIME, audit_event, read_json, write_json
         runtime = read_json("runtime.json")
-        fields = {
+        from runtime_control import firestore_timestamp_fields
+        fields = firestore_timestamp_fields({
             "state": "complete",
             "responded_at": SERVER_TIMESTAMP,
             "version": runtime.get("runtime_version", version),
@@ -206,7 +210,7 @@ def respond_to_update(client, version, commit):
             "bootstrap_commit": runtime.get("bootstrap_commit", "unknown"),
             "update_status": read_json("update-status.json"),
             "managed": __import__("os").environ.get("CHECKER_MANAGED") == "1",
-        }
+        })
         if ping.get("action") == "update" and fields["managed"]:
             marker = RUNTIME / "update-request"
             marker.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -232,7 +236,9 @@ def format_ist(value):
     if not value:
         return 'none yet'
     try:
-        moment = datetime.fromisoformat(value)
+        moment = value if isinstance(value, datetime) else datetime.fromisoformat(value)
+        if moment.tzinfo is None:
+            moment = moment.replace(tzinfo=timezone.utc)
         age = max(0, int((datetime.now(timezone.utc) - moment).total_seconds()))
         return moment.astimezone(timezone(timedelta(hours=5, minutes=30))).strftime('%d %b %Y, %I:%M:%S %p IST') + f' ({age}s ago)'
     except (ValueError, TypeError):
@@ -297,8 +303,11 @@ def main():
                     print('Update: ' + str(progress.get('state', 'unknown')))
                     if progress.get('version'): print('  Release: ' + str(progress['version']))
                     if progress.get('reason'): print('  Details: ' + str(progress['reason']))
-                    if isinstance(progress.get('at'), (int, float)):
-                        print('  Checked: ' + format_ist(datetime.fromtimestamp(progress['at'], timezone.utc).isoformat()))
+                    if isinstance(progress.get('at'), (int, float, datetime)):
+                        checked_at = progress['at']
+                        if isinstance(checked_at, (int, float)):
+                            checked_at = datetime.fromtimestamp(checked_at, timezone.utc)
+                        print('  Checked: ' + format_ist(checked_at))
                 if args.update:
                     print(f"Homelab runtime {reply.get('version') or 'untagged'}: "
                           f"{reply.get('result') or 'update check queued'}.")
