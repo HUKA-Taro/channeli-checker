@@ -144,17 +144,7 @@ def respond(key_path, database, snapshot, stop, homelab=None):
     if client is None:
         return
     host_id = uuid4().hex
-    if __import__("os").environ.get("CHECKER_MANAGED") == "1":
-        try:
-            client.document(CONTROL_DOC).set({
-                "layout_version": 1,
-                "description": "Home Lab control status and named command mailboxes",
-                "runtime_version": (homelab or ("", ""))[0],
-                "runtime_commit": (homelab or ("", ""))[1],
-                "last_started_at": SERVER_TIMESTAMP,
-            }, **RPC_OPTIONS)
-        except Exception as error:
-            logging.warning("Could not initialize control document: %s", type(error).__name__)
+    overview = None
     next_heartbeat = 0
     while not stop.is_set():
         if time.monotonic() >= next_heartbeat:
@@ -212,7 +202,45 @@ def respond(key_path, database, snapshot, stop, homelab=None):
         if homelab is not None:
             respond_to_update(client, *homelab)
             publish_update_progress(client)
+            overview = publish_control_overview(client, overview)
         stop.wait(POLL_SECONDS)
+
+
+def publish_control_overview(client, previous=None):
+    """Refresh the console overview only when startup or update metadata changes."""
+    from runtime_control import firestore_timestamp_fields, read_json
+
+    try:
+        runtime = read_json("runtime.json")
+        worker = read_json("worker-starting.json")
+        update = read_json("update-status.json")
+        if not runtime.get("runtime_version") or worker.get("pid") != os.getpid():
+            return previous
+        started = firestore_timestamp_fields({"started_at": worker.get("started_at")})["started_at"]
+        checked = firestore_timestamp_fields({"at": update.get("at")})["at"]
+        if not isinstance(started, datetime):
+            return previous
+        if not isinstance(checked, datetime):
+            checked = None
+        fields = {
+            "runtime_version": runtime["runtime_version"],
+            "bootstrap_version": runtime.get("bootstrap_version", "unknown"),
+            "last_started_at": started,
+            "last_update": {
+                "state": update.get("state"), "version": update.get("version"),
+                "checked_at": checked, "error_code": update.get("error_code"),
+                "reason": update.get("reason"),
+            },
+        }
+        if fields != previous:
+            client.document(CONTROL_DOC).set(
+                {**fields, "overview_updated_at": SERVER_TIMESTAMP},
+                merge=list(fields) + ["overview_updated_at"], **RPC_OPTIONS,
+            )
+        return fields
+    except Exception as error:
+        logging.warning("Control overview unavailable: %s", type(error).__name__)
+        return previous
 
 
 def publish_update_progress(client):

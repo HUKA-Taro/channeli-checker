@@ -72,7 +72,16 @@ The existing setup needs:
 1. The `checker-status` Firestore database.
 2. The rules in `firestore.status.rules`, selected by `firebase.status.config`; the app-facing `checker_status/public` path remains unchanged.
 3. The Home Lab service account with Firestore access and Firebase Cloud Messaging permission.
-4. A private laptop status credential with permission to read and write remote command documents, if you want to use `checker_status.py` remotely. Named mailboxes are nested under `checker_status/homelab_control/mailboxes/`; the parent document records the mailbox schema version. Log chunks are under `checker_status/homelab_control/mailboxes/logs/chunks/0000`, `0001`, and so on.
+4. A private laptop status credential with permission to read and write remote command documents, if you want to use `checker_status.py` remotely. Named mailboxes are nested under `checker_status/homelab_control/mailboxes/`; the parent document shows a small overview from active runtime records. Log chunks are under `checker_status/homelab_control/mailboxes/logs/chunks/0000`, `0001`, and so on.
+
+The `homelab_control` overview contains `runtime_version`, `bootstrap_version`,
+`last_started_at` (the current worker's start time), `last_update` (state, target
+version, check time and error details), and `overview_updated_at`. It uses the
+managed runtime's saved metadata rather than the original checkout's Git version.
+It refreshes after worker startup or a change in runtime/update metadata; unchanged
+polls do not write it again. Timestamps remain native Firestore instants, displayed
+in IST when the Console viewer uses UTC+05:30. This is a historical summary, not a
+heartbeat: use `checker_status/public` for current availability.
 
 The checker uses the Firebase Admin SDK for these operations. Admin SDK calls use Google Cloud IAM and bypass Firestore Security Rules. The installed mobile apps use Firestore rules for their allowed reads and writes. The Home Lab control structure is grouped under `checker_status`: `hosts` tracks active checkers, `public` remains the app-readable health document, and `homelab_control` contains the named mailboxes. No app rebuild or Firestore Rules deployment is needed. The Home Lab and laptop identities need Firestore `get`, `create`, and `update` access for mailbox documents and numbered log chunks. The mailbox polling uses direct document reads rather than a collection query; downloaded or expired log payloads are cleared in place rather than deleted, so this design does not require Firestore list or delete permissions. Existing top-level `checker_commands` records from an older checker are not used by the named-mailbox version and can be removed after confirming no old request is still needed.
 

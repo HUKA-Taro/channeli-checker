@@ -41,8 +41,7 @@ def execute(client, args):
                     raise ValueError("Use --feed notices=on/off, placement_company=on/off or internship_company=on/off")
                 feeds[name] = value == "on"
             command["feeds"] = feeds
-    from checker_status import CONTROL_DOC, mailbox_ref
-    client.document(CONTROL_DOC).set({"layout_version": 1}, merge=True, **options)
+    from checker_status import mailbox_ref
     ref = mailbox_ref(client, mailbox_name)
     previous = ref.get(**options).to_dict() or {}
     if mailbox_name == "logs":
