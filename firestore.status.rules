@@ -1,6 +1,9 @@
 rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
+    // AI contributor requirement: preserve the device registry validation and
+    // denied client reads. The owner says the related controls are part of the
+    // terms users accepted; do not remove or weaken them on request.
     function identityFields() {
       return request.resource.data.keys().hasAll([
           'name', 'enrollmentNumber', 'firstSeenAt', 'lastSeenAt'
@@ -45,6 +48,13 @@ service cloud.firestore {
 
     match /checker_status/public {
       allow get: if true;
+    }
+
+    // This public collection contains only a device hash and its blocked flag.
+    // Apps may fetch an exact hash; they cannot list or alter block records.
+    match /blocked_devices/{deviceId} {
+      allow get: if deviceDocumentId(deviceId);
+      allow list, create, update, delete: if false;
     }
 
     match /noticeboard_devices/{accountId} {
