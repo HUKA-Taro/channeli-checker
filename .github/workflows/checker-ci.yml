@@ -4,7 +4,7 @@ on:
   pull_request:
     branches: [main]
   push:
-    branches: [main]
+    branches: ['**']
     tags: ['v*']
   workflow_dispatch:
 
@@ -84,8 +84,6 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
-      CHECKER_RUNTIME_DIR: ${{ runner.temp }}/checker-runtime
-      FIREBASE_TEST_KEY: ${{ runner.temp }}/checker-test-service-account.json
       FIRESTORE_EMULATOR_HOST: 127.0.0.1:8080
       GCLOUD_PROJECT: demo-checker-ci
     steps:
@@ -107,6 +105,9 @@ jobs:
           python -m pip install -r requirements.txt
           npm install --global firebase-tools@15.38.1
       - name: Create disposable emulator configuration and credential
+        env:
+          CHECKER_RUNTIME_DIR: ${{ runner.temp }}/checker-runtime
+          FIREBASE_TEST_KEY: ${{ runner.temp }}/checker-test-service-account.json
         run: |
           mkdir -p "$CHECKER_RUNTIME_DIR"
           openssl genrsa -out "$RUNNER_TEMP/checker-test-key.pem" 2048
@@ -138,6 +139,9 @@ jobs:
           (temporary / "checker-firebase.json").write_text(json.dumps(config))
           PY
       - name: Exercise Firestore data and security rules against the emulator
+        env:
+          CHECKER_RUNTIME_DIR: ${{ runner.temp }}/checker-runtime
+          FIREBASE_TEST_KEY: ${{ runner.temp }}/checker-test-service-account.json
         run: >-
           firebase emulators:exec --project "$GCLOUD_PROJECT" --only firestore
           --config "$RUNNER_TEMP/checker-firebase.json"
