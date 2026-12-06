@@ -279,4 +279,13 @@ pip install -r requirements.txt
 python -m unittest discover -s tests -v
 ```
 
+The GitHub Actions `Checker CI` workflow runs tests and source-import checks on
+Linux with Python 3.11 and 3.14, then checks the Windows tray import and tests on
+Windows with Python 3.11. It reports branch coverage and enforces a 60% combined
+floor across the core runtime modules. A separate job tests heartbeat, named
+mailboxes, and app-facing Firestore rules against a disposable emulator with a
+test-only service account. No job connects to production Firebase, Channel i,
+FCM, or a physical Home Lab; a released backend still needs a deployment health
+check.
+
 Never commit `.local-checker`, `.venv`, Firebase service-account JSON, or exported logs. These paths are ignored by Git. Keep the Home Lab Firebase key outside the repository and restrict it to the service account.
