@@ -375,6 +375,7 @@ class RuntimeTests(unittest.TestCase):
             self.assertEqual(outcome, "failed")
             self.assertEqual(bootstrap.read_json("active-release.json")["path"], str(previous))
             self.assertEqual(bootstrap.read_json("rejected-release.json")["path"], str(candidate))
+    @unittest.skipUnless(os.name == "posix", "Bootstrap file promotion uses Linux path semantics")
     def test_healthy_bootstrap_handoff_installs_candidate_and_keeps_backup(self):
         updater = load_bootstrap_updater()
         runtime = self.root / "runtime"
