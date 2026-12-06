@@ -1,4 +1,5 @@
 """Boundaries between worker, supervisor, and installed-launcher recovery."""
+import os
 from pathlib import Path
 import tempfile
 import unittest
@@ -7,6 +8,7 @@ from unittest.mock import patch
 from tests.test_runtime import load_bootstrap
 
 
+@unittest.skipUnless(os.name == "posix", "The managed Home Lab bootstrap is Linux-only")
 class FinalLifecycleTests(unittest.TestCase):
     def test_long_lived_failed_supervisors_still_trigger_runtime_rollback(self):
         bootstrap = load_bootstrap()

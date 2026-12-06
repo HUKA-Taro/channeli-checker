@@ -3,5 +3,11 @@
 *.pyc
 *.zip
 *.json
+.coverage
+.coverage.*
+coverage.xml
+htmlcov/
+firebase-debug.log
+firestore-debug.log
 .env
 .env.*

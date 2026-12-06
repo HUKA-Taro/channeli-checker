@@ -1,4 +1,5 @@
 import json
+import os
 from pathlib import Path
 import tempfile
 import unittest
@@ -37,6 +38,7 @@ class CandidateObservationTests(unittest.TestCase):
         self.assertFalse(observation.observe(True, {"pid": 10, "cycles": 3}, 31))
         self.assertTrue(observation.observe(True, {"pid": 10, "cycles": 4}, 60))
 
+    @unittest.skipUnless(os.name == "posix", "Managed bootstrap paths are Linux-only")
     def test_readiness_rejects_missing_stale_or_wrong_worker_heartbeat(self):
         updater = load_bootstrap_updater()
         with tempfile.TemporaryDirectory() as directory:
@@ -63,6 +65,7 @@ class CandidateObservationTests(unittest.TestCase):
                 state["settings.json"] = {"interval": 600}
                 self.assertTrue(updater.candidate_is_healthy(process, "test", candidate))
 
+    @unittest.skipUnless(os.name == "posix", "Bootstrap file promotion uses Linux path and permission semantics")
     def test_promotion_persists_restart_confirmation_before_claiming_success(self):
         updater = load_bootstrap_updater()
         with tempfile.TemporaryDirectory() as directory:

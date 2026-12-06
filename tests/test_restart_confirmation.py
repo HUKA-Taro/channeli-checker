@@ -1,4 +1,5 @@
 import json
+import os
 from pathlib import Path
 import tempfile
 import time
@@ -7,6 +8,7 @@ from unittest.mock import patch
 from tests.test_runtime import load_bootstrap
 
 
+@unittest.skipUnless(os.name == "posix", "Installed bootstrap recovery is Linux-only")
 class RestartConfirmationTests(unittest.TestCase):
     def test_recovered_runtime_clears_mismatched_restart_target(self):
         bootstrap = load_bootstrap()
