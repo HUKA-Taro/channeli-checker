@@ -334,7 +334,18 @@ def format_ist(value):
         if moment.tzinfo is None:
             moment = moment.replace(tzinfo=timezone.utc)
         age = max(0, int((datetime.now(timezone.utc) - moment).total_seconds()))
-        return moment.astimezone(timezone(timedelta(hours=5, minutes=30))).strftime('%d %b %Y, %I:%M:%S %p IST') + f' ({age}s ago)'
+        if age < 60:
+            relative_age = f"{age} {'second' if age == 1 else 'seconds'} ago"
+        else:
+            hours, remainder = divmod(age, 3600)
+            minutes, seconds = divmod(remainder, 60)
+            parts = []
+            if hours:
+                parts.append(f"{hours} {'hour' if hours == 1 else 'hours'}")
+            parts.append(f"{minutes} {'minute' if minutes == 1 else 'minutes'}")
+            parts.append(f"{seconds} {'second' if seconds == 1 else 'seconds'}")
+            relative_age = " ".join(parts) + " ago"
+        return moment.astimezone(timezone(timedelta(hours=5, minutes=30))).strftime('%d %b %Y, %I:%M:%S %p IST') + f' ({relative_age})'
     except (ValueError, TypeError):
         return str(value)
 
