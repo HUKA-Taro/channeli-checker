@@ -89,6 +89,7 @@ class InstalledBootstrapTests(unittest.TestCase):
             log = (root / "state" / "bootstrap.log").read_text()
             self.assertIn(" IST WARNING installed bootstrap ready", log)
 
+    @unittest.skipUnless(os.name == "posix", "Bootstrap file replacement uses Linux path semantics")
     def test_failed_installed_startup_restores_old_launcher(self):
         updater = load_bootstrap_updater()
         with tempfile.TemporaryDirectory() as directory:

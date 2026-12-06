@@ -301,6 +301,7 @@ class RuntimeTests(unittest.TestCase):
         error.close()
         self.assertGreaterEqual(delay, 1)
         self.assertLessEqual(delay, app_versions.MAX_RATE_LIMIT_DELAY_SECONDS)
+    @unittest.skipUnless(os.name == "posix", "Managed Home Lab path semantics are Linux-only")
     def test_active_release_record_recovers_to_previous_allowed_release(self):
         bootstrap = load_bootstrap()
         runtime = self.root / "runtime"
@@ -332,6 +333,7 @@ class RuntimeTests(unittest.TestCase):
              patch.object(bootstrap, "run_locked", side_effect=[RuntimeError("temporary"), ("stopped", {})]) as run:
             self.assertEqual(bootstrap.run_bootstrap_loop(args, self.root / "key.json", parser), 0)
         self.assertEqual(run.call_count, 2)
+    @unittest.skipUnless(os.name == "posix", "Managed Home Lab path semantics are Linux-only")
     def test_repeated_ready_supervisor_crashes_roll_back_and_keep_bootstrap_running(self):
         bootstrap = load_bootstrap()
         runtime = self.root / "runtime"
@@ -353,6 +355,7 @@ class RuntimeTests(unittest.TestCase):
             self.assertEqual(result[0], "stopped")
             self.assertEqual(run.call_count, 5)
             self.assertEqual(bootstrap.read_json("active-release.json")["path"], str(previous))
+    @unittest.skipUnless(os.name == "posix", "Managed Home Lab path semantics are Linux-only")
     def test_runtime_start_exception_restores_previous_release(self):
         bootstrap = load_bootstrap()
         runtime = self.root / "runtime"
@@ -421,6 +424,7 @@ class RuntimeTests(unittest.TestCase):
                 list(runtime.glob("bootstrap-backup.py")),
                 [runtime / "bootstrap-backup.py"],
             )
+    @unittest.skipUnless(os.name == "posix", "Bootstrap atomic replacement is Linux-only")
     def test_bootstrap_file_is_restored_if_handoff_metadata_commit_fails(self):
         updater = load_bootstrap_updater()
         runtime = self.root / "runtime"
@@ -452,6 +456,7 @@ class RuntimeTests(unittest.TestCase):
                         candidate, pending, str(installed), str(installed)
                     )
         self.assertEqual((installed / "run_homelab.py").read_bytes(), old_script)
+    @unittest.skipUnless(os.name == "posix", "Installed bootstrap path semantics are Linux-only")
     def test_bootstrap_version_uses_persisted_metadata_after_launcher_promotion(self):
         installed = self.root / "installed"
         installed.mkdir()
@@ -643,6 +648,7 @@ class RuntimeTests(unittest.TestCase):
             self.assertTrue(supervisor.worker_health_stale({"last_cycle_at": 800}, now=4600))
         self.assertTrue(supervisor.worker_health_stale({"last_cycle_at": "bad"}, now=1000))
 
+    @unittest.skipUnless(os.name == "posix", "Managed Home Lab path semantics are Linux-only")
     def test_bootstrap_restores_previous_and_rejects_failed_candidate(self):
         import importlib.util
         fake_fcntl = types.SimpleNamespace()

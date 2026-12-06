@@ -12,6 +12,7 @@ from tests.test_runtime import load_bootstrap, load_bootstrap_updater
 
 class CandidateProcess:
     def __init__(self, returncode=None):
+        self.pid = 12345
         self.returncode = returncode
 
     def poll(self):
