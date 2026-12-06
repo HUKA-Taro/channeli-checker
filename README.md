@@ -19,7 +19,8 @@ On first successful contact with a feed, the checker saves a baseline without al
 Use the tray app when you want to start and stop polling yourself on a Windows laptop. It has a small status window and a notification-area menu.
 
 - Start or stop feed checking.
-- See record counts and the time of the last cycle.
+- See record counts and the time of the last cycle for Noticeboard, placement-company results, and internship-company results.
+- Set the local polling interval (1–3600 seconds) and enable or pause each feed. These settings are saved under `.local-checker` and affect this Windows computer only.
 - Send a test push to Noticeboard V2, Placement V2, or both apps.
 - Store local settings, snapshot, and logs under `.local-checker`.
 - Publish the checker heartbeat and app release policies to Firestore when configured.
