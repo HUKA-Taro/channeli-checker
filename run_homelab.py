@@ -1,7 +1,5 @@
 """Persistent Linux bootstrap for the managed Channel i checker."""
 
-# v1.1.8: comment-only change to exercise the installed-bootstrap update path.
-
 import argparse
 import fcntl
 import json
@@ -30,12 +28,10 @@ INSTALLED_OBSERVATION_SECONDS = 300
 STOP = threading.Event()
 IST = timezone(timedelta(hours=5, minutes=30))
 
-
 class BootstrapFormatter(logging.Formatter):
     def formatTime(self, record, datefmt=None):
         stamp = datetime.fromtimestamp(record.created, IST)
         return stamp.strftime("%Y-%m-%d %H:%M:%S,%f")[:-3] + " IST"
-
 
 class BootstrapLogHandler(TimedRotatingFileHandler):
     def computeRollover(self, currentTime):
@@ -51,7 +47,6 @@ class BootstrapLogHandler(TimedRotatingFileHandler):
         finally:
             self.rolloverAt = self.computeRollover(time.time())
 
-
 def read_json(name, default=None):
     try:
         data = json.loads((RUNTIME / name).read_text(encoding="utf-8"))
@@ -60,7 +55,6 @@ def read_json(name, default=None):
     if not isinstance(data, dict):
         return {} if default is None else default
     return data
-
 
 def write_json(name, value):
     RUNTIME.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -72,7 +66,6 @@ def write_json(name, value):
         os.fsync(stream.fileno())
     os.chmod(temporary, 0o600)
     os.replace(temporary, target)
-
 
 def allowed_release(path):
     resolved = Path(path).resolve()
@@ -111,7 +104,6 @@ def active_record(fallback=None):
         return record
     raise ValueError("No safe runtime release is available")
 
-
 def configure_bootstrap_logging():
     # Docker restarts this file beside an older checkout after promotion.
     # Bootstrap startup must depend only on Python's standard library.
@@ -126,7 +118,6 @@ def configure_bootstrap_logging():
         handler.setFormatter(BootstrapFormatter("%(asctime)s %(levelname)s %(message)s"))
         logger.addHandler(handler)
 
-
 def runtime_environment(handoff_token=None):
     env = os.environ.copy()
     env.update({
@@ -138,7 +129,6 @@ def runtime_environment(handoff_token=None):
     if handoff_token:
         env["CHECKER_BOOTSTRAP_HANDOFF_TOKEN"] = handoff_token
     return env
-
 
 def stop_process(process, timeout=120):
     if process.poll() is not None:
@@ -155,7 +145,6 @@ def stop_process(process, timeout=120):
         except (ProcessLookupError, PermissionError):
             process.kill()
         process.wait()
-
 
 def restore_previous(active, failed_path, reason):
     previous = active.get("previous")
@@ -177,7 +166,6 @@ def restore_previous(active, failed_path, reason):
     logging.error("Rolled back %s to %s: %s", failed_path, previous, reason)
     return True
 
-
 def ready_for(process, status):
     if status.get("pid") != process.pid:
         return False, None
@@ -187,7 +175,6 @@ def ready_for(process, status):
             or not isinstance(health.get("cycles"), int) or health["cycles"] < 1):
         return False, None
     return True, (process.pid, worker_pid)
-
 
 def confirm_installed_restart(release, status):
     pending = read_json("restart-confirmation.json")
