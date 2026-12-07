@@ -145,7 +145,8 @@ class ReleaseQualification(unittest.TestCase):
         (self.state / "poll-state.json").write_text(json.dumps({
             "qualification_marker": self.snapshot_marker, "feeds": {},
         }))
-        self.persisted_settings = {"interval": 7, "feeds": {f: True for f in FEEDS}}
+        self.persisted_settings = {"interval": 7, "feeds": {f: True for f in FEEDS},
+                                   "feed_intervals": {}}
         (self.state / "settings.json").write_text(json.dumps(self.persisted_settings))
         self.origin = self.directory / "origin"
         self.origin.mkdir()
@@ -469,7 +470,7 @@ class ReleaseQualification(unittest.TestCase):
         old_launcher = (self.installed / "run_homelab.py").read_bytes()
         self.persisted_settings = {"interval": 7, "feeds": {
             "notices": True, "placement_company": True, "internship_company": False,
-        }}
+        }, "feed_intervals": {}}
         self.command("settings", "settings", **self.persisted_settings)
         self.assert_persistence()
         bootstrap_tag = self.candidate(bootstrap=True)
