@@ -3,6 +3,7 @@ import os
 from pathlib import Path
 import tempfile
 import unittest
+from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -49,7 +50,10 @@ class CandidateObservationTests(unittest.TestCase):
                 "active-release.json": {"path": str(candidate)},
                 "active-bootstrap.json": {"path": str(candidate)},
                 "supervisor-ready.json": {"pid": 2, "worker_pid": 3},
-                "worker-health.json": {"pid": 3, "cycles": 2, "last_cycle_at": 990},
+                "worker-health.json": {"pid": 3, "cycles": 2, "last_cycle_at": 990, "started_at": 980,
+                    "feeds": {name: {"checked_at": datetime.fromtimestamp(990, timezone.utc).isoformat(),
+                                     "consecutive_failures": 0}
+                              for name in ("notices", "placement_company", "internship_company")}},
                 "firestore-heartbeat.json": {"pid": 3, "at": 990},
             }
             process = SimpleNamespace(pid=1, poll=lambda: None)

@@ -57,6 +57,7 @@ class Snapshot:
 
 
 def poll_worker(snapshot, worker_stop):
+    worker_started = time.time()
     seen = set()
     completed_cycles = 0
     failures = 0
@@ -76,6 +77,7 @@ def poll_worker(snapshot, worker_stop):
             completed_cycles += 1
             health = {
                 "pid": os.getpid(),
+                "started_at": worker_started,
                 "cycles": completed_cycles,
                 "last_cycle_at": time.time(),
                 "feeds": feed_health,

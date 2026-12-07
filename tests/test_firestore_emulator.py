@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import tempfile
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 from uuid import uuid4
 
@@ -14,6 +15,7 @@ from google.oauth2 import service_account
 
 import checker_status
 import runtime_control
+import remote_commands
 
 
 PROJECT = "demo-checker-ci"
@@ -23,6 +25,28 @@ EMULATOR_HOST = os.environ.get("FIRESTORE_EMULATOR_HOST")
 
 @unittest.skipUnless(EMULATOR_HOST, "Requires the dedicated Firestore emulator CI job")
 class FirestoreEmulatorIntegrationTests(unittest.TestCase):
+    def test_log_download_cleanup_uses_atomic_sdk_preconditions(self):
+        ref = checker_status.mailbox_ref(self.client, "logs")
+        ref.set({})
+        arguments = SimpleNamespace(restart_worker=False, logs="recent", stats=False,
+                                    output=str(runtime_control.RUNTIME / "download.zip"))
+        with patch.dict(os.environ, {"CHECKER_MANAGED": "1"}), \
+                patch.object(runtime_control, "audit_event"), \
+                patch.object(remote_commands.time, "sleep", side_effect=lambda _:
+                             runtime_control.process_commands(self.client)):
+            self.assertEqual(remote_commands.execute(self.client, arguments), 0)
+        result = ref.get().to_dict()
+        self.assertFalse(result["chunks_available"])
+        self.assertIn("downloaded_at", result)
+        self.assertEqual(ref.collection("chunks").document("0000").get().to_dict()["data"], "")
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        runtime = patch.object(runtime_control, "RUNTIME", Path(directory.name))
+        runtime.start()
+        self.addCleanup(runtime.stop)
+
     @classmethod
     def setUpClass(cls):
         credential = service_account.Credentials.from_service_account_file(
@@ -133,6 +157,30 @@ class FirestoreEmulatorIntegrationTests(unittest.TestCase):
             requests.get(f"{self.rest_root}/noticeboard_devices/23118001_test", timeout=5).status_code,
             403,
         )
+
+    def test_settings_boundaries_reject_invalid_values_without_changing_saved_settings(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(
+            runtime_control, "RUNTIME", Path(directory)
+        ), patch.dict(os.environ, {"CHECKER_MANAGED": "1"}), patch.object(
+            runtime_control, "audit_event"
+        ):
+            ref = checker_status.mailbox_ref(self.client, "settings")
+            for interval in (1, 1800, 5):
+                ref.set({"request_id": uuid4().hex, "requested_at": SERVER_TIMESTAMP,
+                         "state": "pending", "action": "settings", "interval": interval})
+                runtime_control.process_commands(self.client)
+                self.assertEqual(ref.get().to_dict()["state"], "complete")
+                self.assertEqual(runtime_control.read_json("settings.json")["interval"], interval)
+            saved = runtime_control.read_json("settings.json")
+            for extra in ({"interval": 0}, {"interval": 1801}, {"interval": True},
+                          {"interval": "5"}, {"feeds": {"unknown": True}},
+                          {"feeds": {"notices": "false"}}):
+                with self.subTest(extra=extra):
+                    ref.set({"request_id": uuid4().hex, "requested_at": SERVER_TIMESTAMP,
+                             "state": "pending", "action": "settings", **extra})
+                    runtime_control.process_commands(self.client)
+                    self.assertEqual(ref.get().to_dict()["state"], "failed")
+                    self.assertEqual(runtime_control.read_json("settings.json"), saved)
 
 
 if __name__ == "__main__":

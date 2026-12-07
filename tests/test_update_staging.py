@@ -81,6 +81,8 @@ class UpdateStagingTests(unittest.TestCase):
 
     def test_valid_forward_release_stages_runtime_only(self):
         result = runtime_supervisor.stage_update(CURRENT)
+        self.assertEqual(runtime_supervisor.read_json("runtime-validation.json")["candidate"],
+                         str(self.candidate.resolve()))
 
         self.assertEqual(result, {"mode": "runtime", "path": str(self.candidate.resolve())})
         active = runtime_supervisor.read_json("active-release.json")

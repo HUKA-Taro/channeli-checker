@@ -16,7 +16,7 @@ from PIL import Image, ImageDraw
 import pystray
 
 from poller import NOTICE_TOPIC, PLACEMENT_TOPIC, poll_feeds, send_push
-from run_local import POLL_INTERVAL, RUNTIME_DIR, Snapshot
+from run_local import RUNTIME_DIR, Snapshot
 from runtime_control import configure_logging, interval, settings, write_json
 
 
@@ -101,7 +101,7 @@ class CheckerWindow:
         ttk.Label(poll, text="Check every", style="Panel.TLabel").grid(row=4, column=0, sticky="w", pady=(12, 0))
         settings_row = ttk.Frame(poll, style="Panel.TFrame")
         settings_row.grid(row=4, column=1, sticky="e", pady=(12, 0))
-        ttk.Spinbox(settings_row, from_=1, to=3600, textvariable=self.interval_value,
+        ttk.Spinbox(settings_row, from_=1, to=1800, textvariable=self.interval_value,
                     width=7).pack(side="left")
         ttk.Label(settings_row, text="seconds", style="Panel.TLabel").pack(side="left", padx=(5, 8))
         self.save_settings_button = ttk.Button(
@@ -184,11 +184,11 @@ class CheckerWindow:
     def save_local_settings(self):
         try:
             poll_interval = int(self.interval_value.get())
-            if not 1 <= poll_interval <= 3600:
+            if not 1 <= poll_interval <= 1800:
                 raise ValueError
         except ValueError:
             messagebox.showwarning(
-                "Invalid polling interval", "Enter a whole number from 1 to 3600 seconds.", parent=self.root
+                "Invalid polling interval", "Enter a whole number from 1 to 1800 seconds.", parent=self.root
             )
             return
         config = {

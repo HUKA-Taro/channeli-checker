@@ -1,0 +1,15 @@
+**/.git
+**/.venv
+**/.local-checker
+**/__pycache__
+**/*.pyc
+**/*.json
+**/*.zip
+.qualification*
+**/*.pem
+**/*.key
+**/*.log*
+.coverage*
+coverage.xml
+htmlcov
+.env*

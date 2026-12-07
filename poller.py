@@ -118,6 +118,8 @@ def feeds():
 
 
 def notices_diff(old, payload):
+    if not isinstance(payload, dict) or not isinstance(payload.get("results"), list):
+        raise ValueError("Expected noticeboard response with a results array")
     new, changes = {}, []
     for item in payload.get("results", []):
         key = str(item.get("id", ""))
@@ -175,12 +177,13 @@ def poll_feeds(blob):
         if not enabled(name):
             continue
         saved = state["feeds"].get(name, {})
+        url_changed = saved.get("url") not in (None, feed["url"])
         started = time.monotonic()
         push_pending = False
         if parse_time(saved.get("retry_until")) > now():
             continue
         headers = {"User-Agent": "ChanneliNoticeResultChecker/1.0"}
-        if saved.get("etag"):
+        if saved.get("etag") and not url_changed:
             headers["If-None-Match"] = saved["etag"]
         try:
             metric(name, "poll_attempts")
@@ -189,6 +192,8 @@ def poll_feeds(blob):
             metric(name, "request_seconds", elapsed, last_request_ms=round(elapsed * 1000))
             logging.info("Feed %s HTTP %s in %.2fs", name, response.status_code, elapsed)
             if response.status_code == 304:
+                if url_changed or "records" not in saved:
+                    raise ValueError("Received 304 without a snapshot for the requested feed URL")
                 metric(name, "poll_successes", last_success=now().isoformat())
                 saved["checked_at"] = now().isoformat()
                 saved["retry_count"] = 0
@@ -208,7 +213,6 @@ def poll_feeds(blob):
             metric(name, "poll_successes", last_success=now().isoformat())
             old = saved.get("records", {})
             last_push = saved.get("last_push_accepted")
-            url_changed = saved.get("url") not in (None, feed["url"])
             quiet_baseline = first_run or url_changed or "records" not in saved
             if url_changed:
                 old = {}

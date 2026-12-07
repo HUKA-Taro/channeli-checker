@@ -125,6 +125,7 @@ def runtime_environment(handoff_token=None):
         "CHECKER_MANAGED": "1",
         "CHECKER_SOURCE_ROOT": str(SOURCE_ROOT),
         "CHECKER_BOOTSTRAP_ROOT": str(ROOT),
+        "CHECKER_BOOTSTRAP_PID": str(os.getpid()),
     })
     if handoff_token:
         env["CHECKER_BOOTSTRAP_HANDOFF_TOKEN"] = handoff_token
@@ -132,6 +133,12 @@ def runtime_environment(handoff_token=None):
 
 def stop_process(process, timeout=120):
     if process.poll() is not None:
+        # A dead session leader can leave its worker alive holding run.lock.
+        # This group belongs to a child launched with start_new_session=True.
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
         return
     try:
         os.killpg(process.pid, signal.SIGTERM)
@@ -145,6 +152,13 @@ def stop_process(process, timeout=120):
         except (ProcessLookupError, PermissionError):
             process.kill()
         process.wait()
+    else:
+        # Waiting for the leader alone does not prove its descendants exited.
+        # A worker ignoring SIGTERM must not survive holding the polling lock.
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
 
 def restore_previous(active, failed_path, reason):
     previous = active.get("previous")
@@ -166,13 +180,48 @@ def restore_previous(active, failed_path, reason):
     logging.error("Rolled back %s to %s: %s", failed_path, previous, reason)
     return True
 
-def ready_for(process, status):
+def enabled_feeds_healthy(health, config, now=None):
+    """Readiness requires working enabled feeds, not just a progressing loop.
+
+    Keep this helper standard-library-only: Docker restarts this launcher beside
+    an older checkout, which may not have new runtime modules installed.
+    """
+    interval = config.get("interval", 5)
+    interval = min(interval, 1800) if type(interval) is int and interval >= 1 else 5
+    switches = config.get("feeds", {})
+    switches = switches if isinstance(switches, dict) else {}
+    feeds = health.get("feeds", {})
+    feeds = feeds if isinstance(feeds, dict) else {}
+    current = time.time() if now is None else now
+    started = health.get("started_at")
+    for name in ("notices", "placement_company", "internship_company"):
+        if switches.get(name) is False:
+            continue
+        if type(started) not in (int, float) or not math.isfinite(started) or not 0 <= current - started:
+            return False
+        info = feeds.get(name, {})
+        if not isinstance(info, dict) or info.get("consecutive_failures"):
+            return False
+        try:
+            checked = datetime.fromisoformat(info["checked_at"])
+            if checked.tzinfo is None:
+                checked = checked.replace(tzinfo=timezone.utc)
+            if (checked.timestamp() < started
+                    or not 0 <= current - checked.timestamp() <= max(300, interval + 120)):
+                return False
+        except (KeyError, TypeError, ValueError, OverflowError):
+            return False
+    return True
+
+
+def ready_for(process, status, require_feeds=False):
     if status.get("pid") != process.pid:
         return False, None
     worker_pid = status.get("worker_pid")
     health = read_json("worker-health.json")
     if (not isinstance(worker_pid, int) or health.get("pid") != worker_pid
-            or not isinstance(health.get("cycles"), int) or health["cycles"] < 1):
+            or not isinstance(health.get("cycles"), int) or health["cycles"] < 1
+            or (require_feeds and not enabled_feeds_healthy(health, read_json("settings.json")))):
         return False, None
     return True, (process.pid, worker_pid)
 
@@ -187,15 +236,15 @@ def confirm_installed_restart(release, status):
     at = heartbeat.get("at")
     checked = worker.get("last_cycle_at")
     interval = read_json("settings.json").get("interval", 5)
-    if type(interval) is not int or not 1 <= interval <= 3600:
-        interval = 5
+    interval = min(interval, 1800) if type(interval) is int and interval >= 1 else 5
     if (not isinstance(status.get("worker_pid"), int)
             or worker.get("pid") != status.get("worker_pid") or type(cycles) is not int
             or type(checked) not in (int, float) or not math.isfinite(checked)
             or not 0 <= time.time() - checked <= max(300, interval + 120)
             or heartbeat.get("pid") != status.get("worker_pid")
             or type(at) not in (int, float) or not math.isfinite(at)
-            or not 0 <= time.time() - at <= 90):
+            or not 0 <= time.time() - at <= 90
+            or not enabled_feeds_healthy(worker, read_json("settings.json"))):
         if "observation_started" in pending:
             for key in ("observation_started", "observed_worker_pid", "first_cycle", "last_observed_cycle"):
                 pending.pop(key, None)
@@ -270,32 +319,50 @@ def run_supervisor(key_path, release, on_ready=None, handoff_token=None):
     )
     started = time.monotonic()
     configured_interval = read_json("settings.json").get("interval", 5)
-    if type(configured_interval) is not int or not 1 <= configured_interval <= 3600:
-        configured_interval = 5
-    confirmation_timeout = max(STARTUP_TIMEOUT_SECONDS, configured_interval + 600)
+    configured_interval = min(configured_interval, 1800) if type(configured_interval) is int and configured_interval >= 1 else 5
+    # A failed first feed cycle can delay the first success by one full interval;
+    # the new worker then needs another interval to prove it advances.
+    confirmation_timeout = max(STARTUP_TIMEOUT_SECONDS, 2 * configured_interval + 600)
     stable_since = None
     stable_key = None
     confirmed = False
     ready_callback_sent = False
+    observed_cycles = None
+    validating_runtime = read_json("runtime-validation.json").get("candidate") == str(release)
+    require_feeds = on_ready is not None or validating_runtime
+    startup_timeout = confirmation_timeout if require_feeds else STARTUP_TIMEOUT_SECONDS
     try:
         while not STOP.is_set() and process.poll() is None:
             status = read_json("supervisor-ready.json")
-            is_ready, key = ready_for(process, status)
+            is_ready, key = ready_for(process, status, require_feeds=require_feeds)
             if is_ready:
-                if stable_key != key:
+                health = read_json("worker-health.json")
+                cycles = health.get("cycles") if health.get("pid") == key[1] else None
+                advanced = (type(cycles) is int and type(observed_cycles) is int
+                            and cycles > observed_cycles)
+                if (stable_key != key or (type(cycles) is int and type(observed_cycles) is int
+                                          and cycles < observed_cycles)):
                     stable_key = key
                     stable_since = time.monotonic()
-                if stable_since is not None and time.monotonic() - stable_since >= READY_STABILITY_SECONDS:
+                    advanced = False
+                observed_cycles = cycles
+                if (stable_since is not None and time.monotonic() - stable_since >= READY_STABILITY_SECONDS
+                        # Bootstrap handoffs have their own progress observation
+                        # in the temporary updater; do not require an extra cycle.
+                        and (not validating_runtime or advanced)):
                     confirmed = True
+                    if read_json("runtime-validation.json").get("candidate") == str(release):
+                        (RUNTIME / "runtime-validation.json").unlink(missing_ok=True)
                     if on_ready and not ready_callback_sent:
                         on_ready(status)
                         ready_callback_sent = True
             else:
                 stable_key = None
                 stable_since = None
+                observed_cycles = None
             confirm_installed_restart(release, status if is_ready else {})
-            if not confirmed and time.monotonic() - started > STARTUP_TIMEOUT_SECONDS:
-                logging.error("Runtime did not complete startup within %ss", STARTUP_TIMEOUT_SECONDS)
+            if not confirmed and time.monotonic() - started > startup_timeout:
+                logging.error("Runtime did not complete startup within %ss", startup_timeout)
                 stop_process(process)
                 break
             pending_restart = read_json("restart-confirmation.json")
@@ -308,8 +375,7 @@ def run_supervisor(key_path, release, on_ready=None, handoff_token=None):
     except Exception:
         stop_process(process)
         raise
-    if STOP.is_set():
-        stop_process(process)
+    stop_process(process)
     return process.returncode, confirmed
 
 
@@ -582,10 +648,9 @@ def main():
         for key in ("observation_started", "observed_worker_pid", "first_cycle", "last_observed_cycle"):
             pending_restart.pop(key, None)
         configured_interval = read_json("settings.json").get("interval", 5)
-        if type(configured_interval) is not int or not 1 <= configured_interval <= 3600:
-            configured_interval = 5
+        configured_interval = min(configured_interval, 1800) if type(configured_interval) is int and configured_interval >= 1 else 5
         pending_restart.update(validation_started_at=time.time(),
-                               deadline=time.time() + max(STARTUP_TIMEOUT_SECONDS, configured_interval + 600))
+                               deadline=time.time() + max(STARTUP_TIMEOUT_SECONDS, 2 * configured_interval + 600))
         write_json("restart-confirmation.json", pending_restart)
         logging.info("Checking installed restart for %s", pending_restart.get("version"))
     return run_bootstrap_loop(args, key_path, parser)
