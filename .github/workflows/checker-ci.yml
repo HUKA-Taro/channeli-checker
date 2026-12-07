@@ -119,6 +119,7 @@ jobs:
       - name: Fetch the published release used as the upgrade baseline
         env:
           BASELINE: ${{ inputs.baseline || 'latest' }}
+          GITHUB_TOKEN: ${{ github.token }}
         run: python tools/release_baseline.py "$BASELINE" --output "$GITHUB_ENV"
       - name: Qualify Firestore contracts and real installation, upgrade, and recovery
         run: >-
