@@ -6,6 +6,7 @@ from pathlib import Path
 import time
 from uuid import uuid4
 from google.cloud.firestore import SERVER_TIMESTAMP
+from google.api_core.exceptions import FailedPrecondition
 
 
 def json_value(value):
@@ -65,17 +66,34 @@ def execute(client, args):
             result = data.get("result", {})
             if args.logs:
                 chunks = []
+                snapshots = []
                 chunk_ref = ref.collection("chunks")
                 for index in range(result["chunks"]):
-                    chunks.append(chunk_ref.document(f"{index:04d}").get(**options).to_dict()["data"])
+                    document = chunk_ref.document(f"{index:04d}")
+                    snapshot = document.get(**options)
+                    chunks.append(snapshot.to_dict()["data"])
+                    snapshots.append((document, snapshot.update_time))
+                latest = ref.get(**options)
+                if latest.to_dict().get("request_id") != request_id:
+                    raise ValueError("A newer log export replaced this download; retry after it finishes")
                 path = Path(args.output or "checker-logs.zip")
-                path.write_bytes(base64.b64decode("".join(chunks)))
+                path.write_bytes(base64.b64decode("".join(chunks), validate=True))
                 # Clear the private export payload after download; keep the named mailbox history visible.
-                for index in range(result["chunks"]):
-                    chunk_ref.document(f"{index:04d}").set(
-                        {"data": "", "cleared_at": SERVER_TIMESTAMP}, merge=True, **options,
+                # An atomic batch must still own both the mailbox and every chunk.
+                # A replacement request makes the entire cleanup fail without edits.
+                batch = client.batch()
+                for document, updated in snapshots:
+                    batch.update(
+                        document, {"data": "", "cleared_at": SERVER_TIMESTAMP},
+                        option=client.write_option(last_update_time=updated),
                     )
-                ref.update({"downloaded_at": SERVER_TIMESTAMP, "chunks_available": False}, **options)
+                batch.update(ref, {"downloaded_at": SERVER_TIMESTAMP, "chunks_available": False},
+                             option=client.write_option(last_update_time=latest.update_time))
+                try:
+                    batch.commit(**options)
+                except FailedPrecondition:
+                    # The coherent old archive was saved; leave a newer export alone.
+                    pass
                 print(f"Saved private log archive: {path.resolve()}")
             else:
                 print(json.dumps(result, indent=2, default=json_value))

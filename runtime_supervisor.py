@@ -169,6 +169,9 @@ def stage_update(current, trigger="hourly", request_id=None):
                     request_id=request_id, version=tag, mode="bootstrap")
         return {"mode": "bootstrap", "path": str(candidate)}
 
+    # Persist validation before selecting the candidate so a service restart
+    # cannot bypass its first functional startup check.
+    write_json("runtime-validation.json", {"candidate": str(candidate)})
     write_json("active-release.json", {
         "path": str(candidate), "previous": previous_runtime,
         "version": tag, "commit": target,
@@ -201,11 +204,19 @@ def bootstrap_metadata(root):
     return release_metadata(root)
 
 
+def bootstrap_alive():
+    """A supervised process must not outlive its bootstrap and retain run.lock."""
+    owner = os.environ.get("CHECKER_BOOTSTRAP_PID")
+    return owner is None or owner == str(os.getppid())
+
+
 def main():
     configure_logging("supervisor")
     stop = threading.Event()
     for sig in (signal.SIGTERM, signal.SIGINT):
         signal.signal(sig, lambda *_: stop.set())
+    if not bootstrap_alive():
+        return 1
     python = python_for(ROOT)
     current = git("rev-parse", "HEAD", cwd=ROOT)
     runtime_meta = release_metadata(ROOT)
@@ -227,6 +238,9 @@ def main():
     observed_worker_cycle = None
     try:
         while not stop.is_set():
+            if not bootstrap_alive():
+                logging.error("Bootstrap exited; stopping its supervised polling worker")
+                return 1
             if worker is None or worker.poll() is not None:
                 if worker is not None:
                     stop_worker(worker)

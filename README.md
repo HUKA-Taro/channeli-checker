@@ -20,7 +20,7 @@ Use the tray app when you want to start and stop polling yourself on a Windows l
 
 - Start or stop feed checking.
 - See record counts and the time of the last cycle for Noticeboard, placement-company results, and internship-company results.
-- Set the local polling interval (1–3600 seconds) and enable or pause each feed. These settings are saved under `.local-checker` and affect this Windows computer only.
+- Set the local polling interval (1–1800 seconds) and enable or pause each feed. These settings are saved under `.local-checker` and affect this Windows computer only.
 - Send a test push to Noticeboard V2, Placement V2, or both apps.
 - Store local settings, snapshot, and logs under `.local-checker`.
 - Publish the checker heartbeat and app release policies to Firestore when configured.
@@ -60,7 +60,7 @@ Keep the Firebase key outside the checkout. Do not commit it or copy it into the
 - A failed request preserves the last good snapshot. When access returns, the checker compares the feed with that snapshot.
 - Five seconds is a poll target, not a guarantee of push delivery time. Feed response time, network access, retry delays, FCM, Android notification permission, and app notification preferences all affect delivery.
 
-The three feeds are independently configurable. The default is all enabled. A remote administrator can pause individual feeds or change the poll interval from 1 to 3600 seconds; settings persist on the Home Lab across restarts and releases.
+The three feeds are independently configurable. The default is all enabled. A remote administrator can pause individual feeds or change the poll interval from 1 to 1800 seconds; settings persist on the Home Lab across restarts and releases.
 
 ## Firestore and Firebase
 
@@ -137,7 +137,7 @@ This queues an immediate GitHub release check. It does not force-install a relea
 Settings are saved by the Home Lab and survive its restart and checker updates. Normal defaults are a five-second interval with all feeds enabled.
 
 ```powershell
-# Change the poll interval (allowed range: 1?3600 seconds)
+# Change the poll interval (allowed range: 1?1800 seconds)
 & $python .\checker_status.py --key $key --interval 5
 
 # Pause or resume individual feeds

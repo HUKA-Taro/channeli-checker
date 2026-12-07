@@ -1,7 +1,6 @@
 """Temporary, transactional helper used only when replacing the bootstrap."""
 
 import argparse
-import fcntl
 import json
 import logging
 import os
@@ -12,6 +11,7 @@ import subprocess
 import sys
 import time
 from uuid import uuid4
+from run_homelab import enabled_feeds_healthy
 
 RUNTIME = Path(os.environ.get("CHECKER_RUNTIME_DIR", "")).resolve()
 SOURCE_ROOT = Path(os.environ.get("CHECKER_SOURCE_ROOT", "")).resolve()
@@ -22,7 +22,7 @@ POST_READY_STABILITY_SECONDS = 30
 
 def polling_interval():
     value = read_json("settings.json").get("interval", 5)
-    return value if type(value) is int and 1 <= value <= 3600 else 5
+    return min(value, 1800) if type(value) is int and value >= 1 else 5
 
 
 class CandidateObservation:
@@ -34,7 +34,6 @@ class CandidateObservation:
     def reset(self):
         self.started = None
         self.worker_pid = None
-        self.first_cycle = None
         self.last_cycle = None
 
     def observe(self, healthy, worker, now):
@@ -46,7 +45,7 @@ class CandidateObservation:
             self.reset()
             return False
         if pid != self.worker_pid or self.started is None or cycles < self.last_cycle:
-            self.started, self.worker_pid, self.first_cycle = now, pid, cycles
+            self.started, self.worker_pid = now, pid
             self.last_cycle = cycles
             return False
         advanced = cycles > self.last_cycle
@@ -224,6 +223,7 @@ def candidate_is_healthy(process, token, candidate):
         and worker["cycles"] >= 1
         and fresh_worker and fresh_heartbeat
         and heartbeat.get("pid") == worker.get("pid")
+        and enabled_feeds_healthy(worker, read_json("settings.json"), now)
     )
 
 
@@ -355,7 +355,9 @@ def main():
             "candidate_pid": candidate_process.pid, "started_at": time.time(),
             "updater_pid": os.getpid(),
         })
-        deadline = time.monotonic() + max(STARTUP_TIMEOUT_SECONDS, polling_interval() + 600)
+        # One interval may recover a failed first poll; another proves ongoing
+        # progress after the first successful cycle.
+        deadline = time.monotonic() + max(STARTUP_TIMEOUT_SECONDS, 2 * polling_interval() + 600)
         observation = CandidateObservation()
         while not STOP and time.monotonic() < deadline:
             if candidate_process.poll() is not None:

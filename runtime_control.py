@@ -126,8 +126,7 @@ def settings():
     with LOCK:
         saved = read_json("settings.json", {"interval": 5, "feeds": {}})
         saved_interval = saved.get("interval", 5)
-        if type(saved_interval) is not int or not 1 <= saved_interval <= 3600:
-            saved_interval = 5
+        saved_interval = min(saved_interval, 1800) if type(saved_interval) is int and saved_interval >= 1 else 5
         saved_feeds = saved.get("feeds", {})
         if not isinstance(saved_feeds, dict):
             saved_feeds = {}
@@ -335,8 +334,8 @@ def process_commands(client):
                     config = {"interval": 5, "feeds": {}} if command.get("reset") else settings()
                     if "interval" in command:
                         value = command["interval"]
-                        if type(value) is not int or not 1 <= value <= 3600:
-                            raise ValueError("Polling interval must be 1 to 3600 seconds")
+                        if type(value) is not int or not 1 <= value <= 1800:
+                            raise ValueError("Polling interval must be 1 to 1800 seconds")
                         config["interval"] = value
                     for name, value in command.get("feeds", {}).items():
                         if name not in FEEDS or type(value) is not bool:

@@ -132,6 +132,12 @@ class RuntimeTests(unittest.TestCase):
         self.assertFalse(control.enabled("notices"))
         self.assertTrue(control.enabled("placement_company"))
         self.assertEqual(json.loads((self.root / "settings.json").read_text())["interval"], 12)
+
+    def test_polling_interval_caps_legacy_values_at_thirty_minutes(self):
+        for saved, expected in ((1800, 1800), (1801, 1800), (3600, 1800), (300, 300), (True, 5), (0, 5)):
+            with self.subTest(saved=saved):
+                control.write_json("settings.json", {"interval": saved})
+                self.assertEqual(control.interval(), expected)
     def test_malformed_settings_use_safe_defaults(self):
         control.write_json("settings.json", ["bad"])
         self.assertEqual(control.settings(), {"interval": 5, "feeds": {}})
@@ -644,9 +650,9 @@ class RuntimeTests(unittest.TestCase):
         with patch.object(supervisor, "interval", return_value=5):
             self.assertFalse(supervisor.worker_health_stale({"last_cycle_at": 800}, now=1000))
             self.assertTrue(supervisor.worker_health_stale({"last_cycle_at": 600}, now=1000))
-        with patch.object(supervisor, "interval", return_value=3600):
-            self.assertFalse(supervisor.worker_health_stale({"last_cycle_at": 1000}, now=4600))
-            self.assertTrue(supervisor.worker_health_stale({"last_cycle_at": 800}, now=4600))
+        with patch.object(supervisor, "interval", return_value=1800):
+            self.assertFalse(supervisor.worker_health_stale({"last_cycle_at": 1000}, now=2800))
+            self.assertTrue(supervisor.worker_health_stale({"last_cycle_at": 800}, now=2800))
         self.assertTrue(supervisor.worker_health_stale({"last_cycle_at": "bad"}, now=1000))
 
     @unittest.skipUnless(os.name == "posix", "Managed Home Lab path semantics are Linux-only")

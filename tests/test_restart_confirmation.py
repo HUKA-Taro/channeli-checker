@@ -40,6 +40,9 @@ class RestartConfirmationTests(unittest.TestCase):
                   patch.object(bootstrap, "RUNTIME", root),
                   patch.object(bootstrap.time, "monotonic", side_effect=lambda: clock[0])):
                 bootstrap.write_json("restart-confirmation.json", {"candidate": str(root), "version": "v1.1.7"})
+                # Isolate heartbeat confirmation while all feeds are intentionally paused.
+                bootstrap.write_json("settings.json", {"feeds": {name: False for name in
+                    ("notices", "placement_company", "internship_company")}})
                 bootstrap.write_json("worker-health.json", {"pid": 12, "cycles": 1, "last_cycle_at": time.time()})
                 bootstrap.write_json("firestore-heartbeat.json", {"pid": 11, "at": time.time()})
                 bootstrap.confirm_installed_restart(root, {"worker_pid": 12})
@@ -55,7 +58,6 @@ class RestartConfirmationTests(unittest.TestCase):
                 bootstrap.confirm_installed_restart(root, {"worker_pid": 12})
                 self.assertTrue((root / "restart-confirmation.json").exists())
                 clock[0] = 300
-                bootstrap.write_json("worker-health.json", {"pid": 12, "cycles": 3, "last_cycle_at": time.time()})
                 bootstrap.write_json("worker-health.json", {"pid": 12, "cycles": 3, "last_cycle_at": time.time()})
                 bootstrap.confirm_installed_restart(root, {"worker_pid": 12})
                 self.assertFalse((root / "restart-confirmation.json").exists())

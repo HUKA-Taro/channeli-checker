@@ -187,7 +187,7 @@ def respond(key_path, database, snapshot, stop, homelab=None):
                         "bootstrap_version": runtime.get("bootstrap_version", "unknown"),
                         "bootstrap_commit": runtime.get("bootstrap_commit", "unknown"),
                         "update_status": firestore_timestamp_fields(read_json("update-status.json")),
-                        "managed": __import__("os").environ.get("CHECKER_MANAGED") == "1",
+                        "managed": os.environ.get("CHECKER_MANAGED") == "1",
                     })
                 ref.update(
                     response,
@@ -303,7 +303,7 @@ def respond_to_update(client, version, commit):
             "bootstrap_version": runtime.get("bootstrap_version", "unknown"),
             "bootstrap_commit": runtime.get("bootstrap_commit", "unknown"),
             "update_status": read_json("update-status.json"),
-            "managed": __import__("os").environ.get("CHECKER_MANAGED") == "1",
+            "managed": os.environ.get("CHECKER_MANAGED") == "1",
         })
         if ping.get("action") == "update" and fields["managed"]:
             marker = RUNTIME / "update-request"
@@ -359,14 +359,14 @@ def main():
     action.add_argument("--update", action="store_true", help="Ask the homelab to check GitHub for an update now.")
     action.add_argument("--restart-worker", action="store_true", help="Restart the worker without restarting the service.")
     action.add_argument("--defaults", action="store_true", help="Restore five-second polling with all feeds enabled.")
-    action.add_argument("--interval", type=int, help="Persist polling interval in seconds (1–3600).")
+    action.add_argument("--interval", type=int, help="Persist polling interval in seconds (1–1800).")
     action.add_argument("--stats", action="store_true", help="Retrieve statistics, settings and update progress.")
     action.add_argument("--logs", choices=("recent", "all"), help="Download recent or seven-day logs.")
     parser.add_argument("--feed", action="append", help="Persist a feed switch, e.g. notices=off.")
     parser.add_argument("--output", help="Destination ZIP for downloaded logs.")
     args = parser.parse_args()
-    if args.interval is not None and not 1 <= args.interval <= 3600:
-        parser.error("Interval must be 1–3600 seconds")
+    if args.interval is not None and not 1 <= args.interval <= 1800:
+        parser.error("Interval must be 1–1800 seconds")
     if args.feed and (args.version or args.update or args.stats or args.logs or args.restart_worker or args.defaults):
         parser.error("Feed switches can only be combined with --interval")
 

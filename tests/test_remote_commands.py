@@ -10,11 +10,13 @@ import unittest
 from unittest.mock import patch
 
 import remote_commands
+from google.api_core.exceptions import FailedPrecondition
 
 
 class Snapshot:
-    def __init__(self, data):
-        self.data = data
+    def __init__(self, data, version=0):
+        self.data = dict(data)
+        self.update_time = version
 
     def to_dict(self):
         return dict(self.data)
@@ -23,15 +25,20 @@ class Snapshot:
 class ChunkDocument:
     def __init__(self, data):
         self.data = dict(data)
+        self.version = 0
 
     def get(self, **_kwargs):
-        return Snapshot(self.data)
+        return Snapshot(self.data, self.version)
 
     def set(self, fields, merge=False, **_kwargs):
+        self.version += 1
         if merge:
             self.data.update(fields)
         else:
             self.data = dict(fields)
+
+    def update(self, fields, **_kwargs):
+        self.set(fields, merge=True)
 
 
 class ChunkCollection:
@@ -53,15 +60,18 @@ class Mailbox:
         self.chunks = ChunkCollection(chunks)
         self.request = None
         self.updates = []
+        self.version = 0
 
     def get(self, **_kwargs):
-        return Snapshot(self.data)
+        return Snapshot(self.data, self.version)
 
     def set(self, data, **_kwargs):
+        self.version += 1
         self.request = dict(data)
         self.data = {**data, "state": "complete", "result": self.reply}
 
     def update(self, fields, **_kwargs):
+        self.version += 1
         self.updates.append(dict(fields))
         self.data.update(fields)
 
@@ -84,11 +94,27 @@ def arguments(**overrides):
 
 
 class RemoteCommandTests(unittest.TestCase):
-    def execute(self, mailbox, args):
+    def execute(self, mailbox, args, before_cleanup=None):
+        class Batch:
+            def __init__(self):
+                self.writes = []
+
+            def update(self, ref, fields, option):
+                self.writes.append((ref, fields, option))
+
+            def commit(self, **kwargs):
+                if before_cleanup:
+                    before_cleanup()
+                if any(ref.version != option for ref, _, option in self.writes):
+                    raise FailedPrecondition("Export replaced")
+                for ref, fields, _ in self.writes:
+                    ref.update(fields)
+
+        client = SimpleNamespace(batch=Batch, write_option=lambda last_update_time: last_update_time)
         with patch("checker_status.mailbox_ref", return_value=mailbox), patch(
             "sys.stdout", new_callable=io.StringIO,
         ):
-            return remote_commands.execute(object(), args)
+            return remote_commands.execute(client, args)
 
     def test_settings_request_includes_interval_and_every_feed_switch(self):
         mailbox = Mailbox(reply={"interval": 15})
@@ -137,6 +163,23 @@ class RemoteCommandTests(unittest.TestCase):
         self.assertEqual(mailbox.request["action"], "logs")
         self.assertFalse(mailbox.chunks.document("0000").data["data"])
         self.assertEqual(mailbox.updates[-1]["chunks_available"], False)
+
+    def test_log_cleanup_cannot_clear_a_newer_export(self):
+        encoded = base64.b64encode(b"old archive").decode()
+        mailbox = Mailbox(reply={"chunks": 1}, chunks={"0000": {"data": encoded}})
+
+        def replacement():
+            mailbox.set({"request_id": "new-request", "chunks_available": True})
+            mailbox.chunks.document("0000").set({"data": "new-export"})
+
+        with tempfile.TemporaryDirectory() as directory:
+            destination = Path(directory) / "old.zip"
+            self.assertEqual(self.execute(mailbox, arguments(logs="recent", output=str(destination)),
+                                          before_cleanup=replacement), 0)
+            self.assertEqual(destination.read_bytes(), b"old archive")
+        self.assertEqual(mailbox.data["request_id"], "new-request")
+        self.assertTrue(mailbox.data["chunks_available"])
+        self.assertEqual(mailbox.chunks.document("0000").data["data"], "new-export")
 
     def test_failed_command_reply_is_reported_and_busy_mailbox_is_not_replaced(self):
         failed = Mailbox(previous={"state": "idle"})

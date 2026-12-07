@@ -57,6 +57,8 @@ class FinalLifecycleTests(unittest.TestCase):
                   patch.object(bootstrap.time, "monotonic", side_effect=lambda: clock[0]),
                   patch.object(bootstrap.time, "time", side_effect=lambda: 1000 + clock[0])):
                 bootstrap.write_json("restart-confirmation.json", {"candidate": str(root)})
+                bootstrap.write_json("settings.json", {"feeds": {name: False for name in
+                    ("notices", "placement_company", "internship_company")}})
 
                 def observe(seconds, cycles, last_cycle):
                     clock[0] = seconds
