@@ -9,7 +9,7 @@ import checker_status
 
 
 class HeartbeatTests(unittest.TestCase):
-    def publish(self, feeds, *, roster=None, interval=5, enabled=None):
+    def publish(self, feeds, *, roster=None, interval=5, enabled=None, feed_intervals=None):
         now = datetime.now(timezone.utc)
         client = MagicMock()
         snapshot = SimpleNamespace(
@@ -17,7 +17,8 @@ class HeartbeatTests(unittest.TestCase):
             to_dict=lambda: {"hosts": roster if roster is not None else {}},
         )
         client.document.return_value.get.return_value = snapshot
-        config = {"interval": interval, "feeds": enabled or {}}
+        config = {"interval": interval, "feeds": enabled or {},
+                  "feed_intervals": feed_intervals or {}}
         with patch("runtime_control.settings", return_value=config):
             checker_status.publish_heartbeat(client, "local", feeds)
         batch = client.batch.return_value
@@ -42,6 +43,17 @@ class HeartbeatTests(unittest.TestCase):
         checked = datetime.now(timezone.utc).replace(tzinfo=None).isoformat()
         public, _ = self.publish({"notices": {"checked_at": checked}})
         self.assertTrue(public["notices"])
+
+    def test_feed_health_uses_each_configured_interval(self):
+        checked = datetime.now(timezone.utc) - timedelta(seconds=200)
+        public, _ = self.publish({
+            "notices": {"checked_at": checked.isoformat()},
+            "placement_company": {"checked_at": checked.isoformat()},
+            "internship_company": {"checked_at": checked.isoformat()},
+        }, interval=5, feed_intervals={"notices": 300, "placement_company": 30})
+        self.assertTrue(public["notices"])
+        self.assertFalse(public["placement_company"])
+        self.assertFalse(public["internship_company"])
 
     def test_long_poll_interval_keeps_success_healthy_until_next_expected_poll(self):
         checked = datetime.now(timezone.utc) - timedelta(minutes=8)

@@ -10,6 +10,7 @@ import unittest
 from unittest.mock import patch
 
 import remote_commands
+import checker_status
 from google.api_core.exceptions import FailedPrecondition
 
 
@@ -87,6 +88,8 @@ def arguments(**overrides):
         "defaults": False,
         "interval": None,
         "feed": None,
+        "feed_interval": None,
+        "parsed_feed_intervals": None,
         "output": None,
     }
     values.update(overrides)
@@ -94,6 +97,14 @@ def arguments(**overrides):
 
 
 class RemoteCommandTests(unittest.TestCase):
+    def test_feed_interval_cli_parser_validates_overrides_and_default(self):
+        self.assertEqual(checker_status.parse_feed_intervals([
+            "notices=300", "placement_company=default", "internship_company=1800",
+        ]), {"notices": 300, "placement_company": None, "internship_company": 1800})
+        for invalid in ("unknown=30", "notices=0", "notices=1801", "notices=abc"):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                checker_status.parse_feed_intervals([invalid])
+
     def execute(self, mailbox, args, before_cleanup=None):
         class Batch:
             def __init__(self):
@@ -130,6 +141,18 @@ class RemoteCommandTests(unittest.TestCase):
             "notices": False,
             "placement_company": True,
             "internship_company": False,
+        })
+
+    def test_settings_request_includes_per_feed_overrides_and_default_clears(self):
+        mailbox = Mailbox(reply={"interval": 5})
+        args = arguments(interval=5, feed_interval=[
+            "notices=300", "placement_company=default", "internship_company=1800",
+        ], parsed_feed_intervals={
+            "notices": 300, "placement_company": None, "internship_company": 1800,
+        })
+        self.assertEqual(self.execute(mailbox, args), 0)
+        self.assertEqual(mailbox.request["feed_intervals"], {
+            "notices": 300, "placement_company": None, "internship_company": 1800,
         })
 
     def test_stats_and_worker_restart_use_their_named_mailboxes(self):

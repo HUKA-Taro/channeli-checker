@@ -114,6 +114,31 @@ class UpdateHealthTests(unittest.TestCase):
         self.assertTrue(self.bootstrap.enabled_feeds_healthy(
             {}, {"feeds": {name: False for name in self.names}}, now=1000))
 
+    def test_readiness_applies_each_enabled_feeds_own_freshness_window(self):
+        health = {**self.health, "feeds": {name: dict(value)
+                  for name, value in self.health["feeds"].items()}}
+        health["started_at"] = 400
+        for feed in health["feeds"].values():
+            feed["checked_at"] = datetime.fromtimestamp(500, timezone.utc).isoformat()
+        config = {"interval": 5, "feeds": {}, "feed_intervals": {"notices": 600}}
+        self.assertFalse(self.bootstrap.enabled_feeds_healthy(health, config, now=1000))
+        config["feed_intervals"]["placement_company"] = 600
+        config["feed_intervals"]["internship_company"] = 600
+        self.assertTrue(self.bootstrap.enabled_feeds_healthy(health, config, now=1000))
+
+    def test_update_timeout_uses_slowest_enabled_feed_and_scheduler_uses_fastest(self):
+        config = {
+            "interval": 5,
+            "feeds": {},
+            "feed_intervals": {"notices": 1800, "placement_company": 60,
+                               "internship_company": 300},
+        }
+        self.assertEqual(self.bootstrap.max_enabled_feed_interval(config), 1800)
+        self.assertEqual(self.bootstrap.worker_scheduler_interval(config), 60)
+        config["feeds"]["notices"] = False
+        self.assertEqual(self.bootstrap.max_enabled_feed_interval(config), 300)
+        self.assertEqual(self.bootstrap.worker_scheduler_interval(config), 60)
+
     def test_ordinary_startup_uses_liveness_but_update_requires_working_feeds(self):
         self.health["feeds"] = {}
         with patch.object(self.bootstrap, "read_json", side_effect=lambda name:

@@ -1,5 +1,5 @@
 import time
-from runtime_control import enabled, metric
+from runtime_control import enabled, feed_interval, metric
 
 import hashlib
 import json
@@ -180,8 +180,17 @@ def poll_feeds(blob):
         url_changed = saved.get("url") not in (None, feed["url"])
         started = time.monotonic()
         push_pending = False
-        if parse_time(saved.get("retry_until")) > now():
+        current_time = now()
+        retry_value = saved.get("retry_until")
+        retry_until = parse_time(retry_value)
+        retry_pending = isinstance(retry_value, str) and retry_until > datetime.min.replace(tzinfo=timezone.utc)
+        if retry_until > current_time:
             continue
+        if not url_changed and not retry_pending:
+            last_success = parse_time(saved.get("checked_at"))
+            if (saved.get("checked_at") and
+                    current_time < last_success + timedelta(seconds=feed_interval(name))):
+                continue
         headers = {"User-Agent": "ChanneliNoticeResultChecker/1.0"}
         if saved.get("etag") and not url_changed:
             headers["If-None-Match"] = saved["etag"]
@@ -203,7 +212,8 @@ def poll_feeds(blob):
             if response.status_code == 429 or response.status_code >= 500:
                 count = int(saved.get("retry_count", 0)) + 1
                 saved["retry_count"] = count
-                saved["retry_until"] = (now() + timedelta(seconds=retry_delay(response, count))).isoformat()
+                delay = max(retry_delay(response, count), feed_interval(name))
+                saved["retry_until"] = (now() + timedelta(seconds=delay)).isoformat()
                 state["feeds"][name] = saved
                 metric(name, "poll_failures", last_failure=now().isoformat())
                 logging.warning("%s returned %s; backing off", name, response.status_code)
@@ -255,7 +265,7 @@ def poll_feeds(blob):
         except requests.RequestException as error:
             metric(name, "poll_failures", last_failure=now().isoformat())
             count = int(saved.get("retry_count", 0)) + 1
-            delay = min(MAX_BACKOFF, 5 * (2 ** min(count, 6)))
+            delay = max(feed_interval(name), min(MAX_BACKOFF, 5 * (2 ** min(count, 6))))
             saved["retry_count"] = count
             saved["retry_until"] = (now() + timedelta(seconds=delay)).isoformat()
             state["feeds"][name] = saved
@@ -264,7 +274,7 @@ def poll_feeds(blob):
             if push_pending: metric(name, "push_failures")
             metric(name, "processing_failures", last_failure=now().isoformat())
             failures = int(saved.get("retry_count", 0)) + 1
-            delay = min(MAX_BACKOFF, 5 * (2 ** min(failures, 6)))
+            delay = max(feed_interval(name), min(MAX_BACKOFF, 5 * (2 ** min(failures, 6))))
             saved["retry_count"] = failures
             saved["retry_until"] = (now() + timedelta(seconds=delay)).isoformat()
             state["feeds"][name] = saved

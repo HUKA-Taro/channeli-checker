@@ -14,7 +14,7 @@ import threading
 import time
 from urllib.request import Request, urlopen
 
-from runtime_control import RUNTIME, audit_event, configure_logging, interval, read_json, write_json
+from runtime_control import RUNTIME, audit_event, configure_logging, scheduler_interval, read_json, write_json
 
 ROOT = Path(__file__).resolve().parent
 SOURCE = Path(os.environ.get("CHECKER_SOURCE_ROOT", str(ROOT))).resolve()
@@ -76,7 +76,7 @@ def worker_health_stale(health, now=None):
         return True
     age = (time.time() if now is None else now) - checked
     allowed_age = max(MIN_WORKER_HEALTH_AGE_SECONDS,
-                      interval() + WORKER_HEALTH_GRACE_SECONDS)
+                      scheduler_interval() + WORKER_HEALTH_GRACE_SECONDS)
     return age > allowed_age
 
 

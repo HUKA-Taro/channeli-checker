@@ -190,6 +190,8 @@ def enabled_feeds_healthy(health, config, now=None):
     interval = min(interval, 1800) if type(interval) is int and interval >= 1 else 5
     switches = config.get("feeds", {})
     switches = switches if isinstance(switches, dict) else {}
+    overrides = config.get("feed_intervals", {})
+    overrides = overrides if isinstance(overrides, dict) else {}
     feeds = health.get("feeds", {})
     feeds = feeds if isinstance(feeds, dict) else {}
     current = time.time() if now is None else now
@@ -197,6 +199,8 @@ def enabled_feeds_healthy(health, config, now=None):
     for name in ("notices", "placement_company", "internship_company"):
         if switches.get(name) is False:
             continue
+        feed_seconds = overrides.get(name, interval)
+        feed_seconds = min(feed_seconds, 1800) if type(feed_seconds) is int and feed_seconds >= 1 else interval
         if type(started) not in (int, float) or not math.isfinite(started) or not 0 <= current - started:
             return False
         info = feeds.get(name, {})
@@ -207,11 +211,43 @@ def enabled_feeds_healthy(health, config, now=None):
             if checked.tzinfo is None:
                 checked = checked.replace(tzinfo=timezone.utc)
             if (checked.timestamp() < started
-                    or not 0 <= current - checked.timestamp() <= max(300, interval + 120)):
+                    or not 0 <= current - checked.timestamp() <= max(300, feed_seconds + 120)):
                 return False
         except (KeyError, TypeError, ValueError, OverflowError):
             return False
     return True
+
+
+def max_enabled_feed_interval(config):
+    interval = config.get("interval", 5)
+    interval = min(interval, 1800) if type(interval) is int and interval >= 1 else 5
+    switches = config.get("feeds", {})
+    switches = switches if isinstance(switches, dict) else {}
+    overrides = config.get("feed_intervals", {})
+    overrides = overrides if isinstance(overrides, dict) else {}
+    values = []
+    for name in ("notices", "placement_company", "internship_company"):
+        if switches.get(name) is False:
+            continue
+        value = overrides.get(name, interval)
+        values.append(min(value, 1800) if type(value) is int and value >= 1 else interval)
+    return max(values, default=interval)
+
+
+def worker_scheduler_interval(config):
+    interval = config.get("interval", 5)
+    interval = min(interval, 1800) if type(interval) is int and interval >= 1 else 5
+    switches = config.get("feeds", {})
+    switches = switches if isinstance(switches, dict) else {}
+    overrides = config.get("feed_intervals", {})
+    overrides = overrides if isinstance(overrides, dict) else {}
+    values = []
+    for name in ("notices", "placement_company", "internship_company"):
+        if switches.get(name) is False:
+            continue
+        value = overrides.get(name, interval)
+        values.append(min(value, 1800) if type(value) is int and value >= 1 else interval)
+    return min(values, default=interval)
 
 
 def ready_for(process, status, require_feeds=False):
@@ -235,12 +271,12 @@ def confirm_installed_restart(release, status):
     cycles = worker.get("cycles")
     at = heartbeat.get("at")
     checked = worker.get("last_cycle_at")
-    interval = read_json("settings.json").get("interval", 5)
-    interval = min(interval, 1800) if type(interval) is int and interval >= 1 else 5
+    settings_config = read_json("settings.json")
+    cycle_interval = worker_scheduler_interval(settings_config)
     if (not isinstance(status.get("worker_pid"), int)
             or worker.get("pid") != status.get("worker_pid") or type(cycles) is not int
             or type(checked) not in (int, float) or not math.isfinite(checked)
-            or not 0 <= time.time() - checked <= max(300, interval + 120)
+            or not 0 <= time.time() - checked <= max(300, cycle_interval + 120)
             or heartbeat.get("pid") != status.get("worker_pid")
             or type(at) not in (int, float) or not math.isfinite(at)
             or not 0 <= time.time() - at <= 90
@@ -318,8 +354,8 @@ def run_supervisor(key_path, release, on_ready=None, handoff_token=None):
         cwd=release, env=runtime_environment(handoff_token), start_new_session=True,
     )
     started = time.monotonic()
-    configured_interval = read_json("settings.json").get("interval", 5)
-    configured_interval = min(configured_interval, 1800) if type(configured_interval) is int and configured_interval >= 1 else 5
+    settings_config = read_json("settings.json")
+    configured_interval = max_enabled_feed_interval(settings_config)
     # A failed first feed cycle can delay the first success by one full interval;
     # the new worker then needs another interval to prove it advances.
     confirmation_timeout = max(STARTUP_TIMEOUT_SECONDS, 2 * configured_interval + 600)
@@ -647,8 +683,7 @@ def main():
     if ROOT == SOURCE_ROOT and pending_restart:
         for key in ("observation_started", "observed_worker_pid", "first_cycle", "last_observed_cycle"):
             pending_restart.pop(key, None)
-        configured_interval = read_json("settings.json").get("interval", 5)
-        configured_interval = min(configured_interval, 1800) if type(configured_interval) is int and configured_interval >= 1 else 5
+        configured_interval = max_enabled_feed_interval(read_json("settings.json"))
         pending_restart.update(validation_started_at=time.time(),
                                deadline=time.time() + max(STARTUP_TIMEOUT_SECONDS, 2 * configured_interval + 600))
         write_json("restart-confirmation.json", pending_restart)

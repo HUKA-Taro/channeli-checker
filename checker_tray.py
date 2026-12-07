@@ -17,7 +17,7 @@ import pystray
 
 from poller import NOTICE_TOPIC, PLACEMENT_TOPIC, poll_feeds, send_push
 from run_local import RUNTIME_DIR, Snapshot
-from runtime_control import configure_logging, interval, settings, write_json
+from runtime_control import configure_logging, feed_interval, scheduler_interval, settings, write_json
 
 
 APPS = {"Noticeboard V2": NOTICE_TOPIC, "Placement V2": PLACEMENT_TOPIC}
@@ -55,15 +55,22 @@ class CheckerWindow:
             for name in self.feed_names
         }
         self.interval_value = tk.StringVar(value=str(current_settings.get("interval", 5)))
+        self.feed_interval_values = {
+            name: tk.StringVar(value=str(current_settings.get("feed_intervals", {}).get(name, "")))
+            for name in self.feed_names
+        }
         self.settings_message = tk.StringVar(value="Changes are saved on this computer and apply to local checking only.")
-        self.last_check = tk.StringVar(value=f"Poll interval: {current_settings.get('interval', 5)} seconds")
+        self.last_check = tk.StringVar(value="Feed intervals: " + ", ".join(
+            f"{name} {current_settings.get('feed_intervals', {}).get(name, current_settings.get('interval', 5))}s"
+            for name in self.feed_names
+        ))
         self.test_status = tk.StringVar()
         self.target = tk.StringVar(value="Both apps")
         self.key_status = tk.StringVar(value="Firebase key ready" if LOCAL_KEY.is_file() else "Firebase key needed")
 
         root.title("Channel i Checker")
-        root.geometry("600x650")
-        root.minsize(560, 610)
+        root.geometry("600x760")
+        root.minsize(560, 700)
         root.configure(bg="#eef3f7")
         root.protocol("WM_DELETE_WINDOW", root.withdraw)
 
@@ -98,7 +105,7 @@ class CheckerWindow:
                 row=row, column=0, sticky="w", pady=(6, 0)
             )
             ttk.Label(poll, textvariable=self.feed_status[name], style="Panel.TLabel").grid(row=row, column=1, sticky="e", pady=(6, 0))
-        ttk.Label(poll, text="Check every", style="Panel.TLabel").grid(row=4, column=0, sticky="w", pady=(12, 0))
+        ttk.Label(poll, text="Default interval", style="Panel.TLabel").grid(row=4, column=0, sticky="w", pady=(12, 0))
         settings_row = ttk.Frame(poll, style="Panel.TFrame")
         settings_row.grid(row=4, column=1, sticky="e", pady=(12, 0))
         ttk.Spinbox(settings_row, from_=1, to=1800, textvariable=self.interval_value,
@@ -108,10 +115,16 @@ class CheckerWindow:
             settings_row, text="Save local settings", command=self.save_local_settings
         )
         self.save_settings_button.pack(side="left")
+        for row, (name, label) in enumerate(self.feed_names.items(), start=5):
+            ttk.Label(poll, text=f"{label} interval (blank = default)", style="Panel.TLabel").grid(
+                row=row, column=0, sticky="w", pady=(5, 0)
+            )
+            ttk.Spinbox(poll, from_=1, to=1800, textvariable=self.feed_interval_values[name],
+                        width=7).grid(row=row, column=1, sticky="e", pady=(5, 0))
         ttk.Label(poll, textvariable=self.settings_message, style="Muted.TLabel",
-                  wraplength=500).grid(row=5, column=0, columnspan=2, sticky="w", pady=(8, 0))
+                  wraplength=500).grid(row=8, column=0, columnspan=2, sticky="w", pady=(8, 0))
         controls = ttk.Frame(poll, style="Panel.TFrame")
-        controls.grid(row=6, column=0, columnspan=2, sticky="w", pady=(12, 0))
+        controls.grid(row=9, column=0, columnspan=2, sticky="w", pady=(12, 0))
         self.start_button = ttk.Button(controls, text="Start checking", style="Primary.TButton", command=self.start)
         self.start_button.pack(side="left", padx=(0, 6))
         self.stop_button = ttk.Button(controls, text="Stop checking", command=self.stop, state="disabled")
@@ -178,7 +191,9 @@ class CheckerWindow:
             else:
                 label.set(f"{counts[name]} records" if name in counts else "Waiting to retry")
         self.last_check.set(
-            f"Last cycle {time.strftime('%H:%M:%S')} | interval {current_settings.get('interval', 5)} sec"
+            f"Last cycle {time.strftime('%H:%M:%S')} | feed intervals: " + ", ".join(
+                f"{name} {feed_interval(name)}s" for name in self.feed_names
+            )
         )
 
     def save_local_settings(self):
@@ -191,17 +206,36 @@ class CheckerWindow:
                 "Invalid polling interval", "Enter a whole number from 1 to 1800 seconds.", parent=self.root
             )
             return
+        feed_intervals = {}
+        try:
+            for name, variable in self.feed_interval_values.items():
+                value = variable.get().strip()
+                if value:
+                    parsed = int(value)
+                    if not 1 <= parsed <= 1800:
+                        raise ValueError
+                    feed_intervals[name] = parsed
+        except ValueError:
+            messagebox.showwarning(
+                "Invalid feed interval",
+                "Enter a blank value or a whole number from 1 to 1800 seconds.",
+                parent=self.root,
+            )
+            return
         config = {
             "interval": poll_interval,
             "feeds": {name: variable.get() for name, variable in self.feed_vars.items()},
+            "feed_intervals": feed_intervals,
         }
         try:
             write_json("settings.json", config)
         except OSError as error:
             messagebox.showerror("Could not save settings", f"Local settings could not be saved.\n\n{error}", parent=self.root)
             return
-        self.settings_message.set("Saved. Feed switches apply on the next cycle; the new interval is used while running.")
-        self.last_check.set(f"Poll interval: {poll_interval} seconds")
+        self.settings_message.set("Saved. Blank feed intervals use the default; changes apply during local checking.")
+        self.last_check.set("Feed intervals: " + ", ".join(
+            f"{name} {feed_interval(name)}s" for name in self.feed_names
+        ))
         for name, label in self.feed_status.items():
             if not self.feed_vars[name].get():
                 label.set("Paused")
@@ -258,7 +292,9 @@ class CheckerWindow:
         self.polling = True
         self.stop_requested.clear()
         self.set_status("Checking")
-        self.last_check.set(f"Fetching enabled feeds; interval {interval()} seconds")
+        self.last_check.set("Fetching enabled feeds: " + ", ".join(
+            f"{name} {feed_interval(name)}s" for name in self.feed_names if self.feed_vars[name].get()
+        ))
         self.start_button.state(["disabled"])
         self.stop_button.state(["!disabled"])
         self.tray.update_menu()
@@ -289,8 +325,8 @@ class CheckerWindow:
                 poll_feeds(snapshot)
                 counts = snapshot.counts()
                 self.actions.put((self.update_feed_status, (counts,)))
-                while not self.stop_requested.is_set() and time.monotonic() - started < interval():
-                    self.stop_requested.wait(min(1, max(0, interval() - (time.monotonic() - started))))
+                while not self.stop_requested.is_set() and time.monotonic() - started < scheduler_interval():
+                    self.stop_requested.wait(min(1, max(0, scheduler_interval() - (time.monotonic() - started))))
         except Exception:
             logging.exception("Checker stopped unexpectedly")
             error = True
