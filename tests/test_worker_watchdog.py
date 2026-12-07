@@ -49,7 +49,7 @@ class WorkerWatchdogTests(unittest.TestCase):
                 patch.object(supervisor.threading, 'Event', Event),
                 patch.object(supervisor.time, 'monotonic', side_effect=lambda: clock[0]),
                 patch.object(supervisor.time, 'time', side_effect=lambda: clock[0]),
-                patch.object(supervisor, 'interval', return_value=5),
+                patch.object(supervisor, 'scheduler_interval', return_value=5),
                 patch.object(supervisor, 'python_for', return_value=Path('python')),
                 patch.object(supervisor, 'git', return_value='commit'),
                 patch.object(supervisor, 'release_metadata', return_value={'version': 'v1.1.7', 'commit': 'commit'}),

@@ -11,7 +11,7 @@ import subprocess
 import sys
 import time
 from uuid import uuid4
-from run_homelab import enabled_feeds_healthy
+from run_homelab import enabled_feeds_healthy, max_enabled_feed_interval
 
 RUNTIME = Path(os.environ.get("CHECKER_RUNTIME_DIR", "")).resolve()
 SOURCE_ROOT = Path(os.environ.get("CHECKER_SOURCE_ROOT", "")).resolve()
@@ -21,8 +21,7 @@ POST_READY_STABILITY_SECONDS = 30
 
 
 def polling_interval():
-    value = read_json("settings.json").get("interval", 5)
-    return min(value, 1800) if type(value) is int and value >= 1 else 5
+    return max_enabled_feed_interval(read_json("settings.json"))
 
 
 class CandidateObservation:

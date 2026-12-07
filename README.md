@@ -20,7 +20,7 @@ Use the tray app when you want to start and stop polling yourself on a Windows l
 
 - Start or stop feed checking.
 - See record counts and the time of the last cycle for Noticeboard, placement-company results, and internship-company results.
-- Set the local polling interval (1–1800 seconds) and enable or pause each feed. These settings are saved under `.local-checker` and affect this Windows computer only.
+- Set a local default polling interval and optional per-feed intervals (1–1800 seconds), and enable or pause each feed. A blank feed interval follows the default. These settings are saved under `.local-checker` and affect this Windows computer only.
 - Send a test push to Noticeboard V2, Placement V2, or both apps.
 - Store local settings, snapshot, and logs under `.local-checker`.
 - Publish the checker heartbeat and app release policies to Firestore when configured.
@@ -55,12 +55,12 @@ Keep the Firebase key outside the checkout. Do not commit it or copy it into the
 ## Network and poll behavior
 
 - The Home Lab must use IITR Wi-Fi or another IITR-approved route that can access the Channel i feeds. A timeout or `403 Forbidden` means that feed was not readable from the host at that time.
-- The normal poll interval is five seconds. Feeds are requested one after another, so slow responses can extend a cycle.
+- The default interval is five seconds. Each feed can override it; enabled feeds are requested one after another when due, so slow responses can extend a cycle.
 - Each request has a ten-second timeout. Failed feeds retry with increasing delays capped at 30 seconds; other feeds continue independently.
 - A failed request preserves the last good snapshot. When access returns, the checker compares the feed with that snapshot.
 - Five seconds is a poll target, not a guarantee of push delivery time. Feed response time, network access, retry delays, FCM, Android notification permission, and app notification preferences all affect delivery.
 
-The three feeds are independently configurable. The default is all enabled. A remote administrator can pause individual feeds or change the poll interval from 1 to 1800 seconds; settings persist on the Home Lab across restarts and releases.
+The three feeds are independently configurable. All are enabled by default, and each uses the shared default interval of five seconds unless it has its own override. You can set Noticeboard, Placement, and Internship to different intervals from 1 to 1800 seconds to reduce requests to Channel i. Overrides persist on the Home Lab; changing the default affects feeds without an override. Remote settings and the Admin Tools GUI support per-feed overrides. A blank per-feed value means “use the default.” The poller wakes at the shortest enabled interval and requests each feed only when its own interval is due.
 
 ## Firestore and Firebase
 
@@ -134,11 +134,14 @@ This queues an immediate GitHub release check. It does not force-install a relea
 
 ### Change polling settings
 
-Settings are saved by the Home Lab and survive its restart and checker updates. Normal defaults are a five-second interval with all feeds enabled.
+Settings are saved by the Home Lab and survive its restart and checker updates. Normal defaults are a five-second interval with all feeds enabled. Each feed uses the default unless it has an override.
 
 ```powershell
-# Change the poll interval (allowed range: 1?1800 seconds)
+# Change the default interval for feeds without an override (1 to 1800 seconds)
 & $python .\checker_status.py --key $key --interval 5
+
+# Override intervals per feed (seconds); "default" removes that feed override
+& $python .\checker_status.py --key $key --feed-interval notices=300 --feed-interval placement_company=60 --feed-interval internship_company=default
 
 # Pause or resume individual feeds
 & $python .\checker_status.py --key $key --feed notices=off

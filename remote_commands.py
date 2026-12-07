@@ -34,6 +34,22 @@ def execute(client, args):
         command.update(action="settings")
         if args.defaults: command["reset"] = True
         if args.interval is not None: command["interval"] = args.interval
+        feed_intervals = getattr(args, "parsed_feed_intervals", None)
+        if feed_intervals is None:
+            feed_intervals = {}
+            for entry in getattr(args, "feed_interval", None) or ():
+                name, separator, raw_value = entry.partition("=")
+                if not separator:
+                    raise ValueError("Use --feed-interval feed=seconds or feed=default")
+                if raw_value.casefold() == "default":
+                    feed_intervals[name] = None
+                else:
+                    try:
+                        feed_intervals[name] = int(raw_value)
+                    except ValueError as error:
+                        raise ValueError("Feed interval must be default or a whole number") from error
+        if feed_intervals:
+            command["feed_intervals"] = feed_intervals
         if args.feed:
             feeds = {}
             for entry in args.feed:

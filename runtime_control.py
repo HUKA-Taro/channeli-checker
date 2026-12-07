@@ -134,10 +134,40 @@ def settings():
             name: value for name, value in saved_feeds.items()
             if name in FEEDS and type(value) is bool
         }
-        return {"interval": saved_interval, "feeds": feeds}
+        saved_intervals = saved.get("feed_intervals", {})
+        if not isinstance(saved_intervals, dict):
+            saved_intervals = {}
+        feed_intervals = {
+            name: min(value, 1800)
+            for name, value in saved_intervals.items()
+            if name in FEEDS and type(value) is int and value >= 1
+        }
+        return {"interval": saved_interval, "feeds": feeds,
+                "feed_intervals": feed_intervals}
 
 def interval():
     return settings().get("interval", 5)
+
+def feed_interval(name):
+    config = settings()
+    return config.get("feed_intervals", {}).get(name, config.get("interval", 5))
+
+
+def max_feed_interval(config=None):
+    config = config or settings()
+    base = config.get("interval", 5)
+    overrides = config.get("feed_intervals", {})
+    active = [name for name in FEEDS if config.get("feeds", {}).get(name, True)]
+    return max((overrides.get(name, base) for name in active), default=base)
+
+
+def scheduler_interval():
+    config = settings()
+    active = [name for name in FEEDS if config.get("feeds", {}).get(name, True)]
+    if not active:
+        return config["interval"]
+    intervals = config.get("feed_intervals", {})
+    return min(intervals.get(name, config["interval"]) for name in active)
 
 def enabled(name):
     return settings().get("feeds", {}).get(name, True)
@@ -331,7 +361,7 @@ def process_commands(client):
             if action == "settings":
                 with LOCK:
                     previous_config = settings()
-                    config = {"interval": 5, "feeds": {}} if command.get("reset") else settings()
+                    config = {"interval": 5, "feeds": {}, "feed_intervals": {}} if command.get("reset") else settings()
                     if "interval" in command:
                         value = command["interval"]
                         if type(value) is not int or not 1 <= value <= 1800:
@@ -341,6 +371,15 @@ def process_commands(client):
                         if name not in FEEDS or type(value) is not bool:
                             raise ValueError("Unknown feed or invalid switch")
                         config.setdefault("feeds", {})[name] = value
+                    for name, value in command.get("feed_intervals", {}).items():
+                        if name not in FEEDS:
+                            raise ValueError("Unknown feed interval")
+                        if value is None:
+                            config.setdefault("feed_intervals", {}).pop(name, None)
+                            continue
+                        if type(value) is not int or not 1 <= value <= 1800:
+                            raise ValueError("Feed polling interval must be 1 to 1800 seconds")
+                        config.setdefault("feed_intervals", {})[name] = value
                     write_json("settings.json", config)
                     result = config
                 changes = {}
@@ -356,6 +395,15 @@ def process_commands(client):
                     after = current_feeds.get(feed, True)
                     if before != after:
                         changes.setdefault("feeds", {})[feed] = {"from": before, "to": after}
+                previous_feed_intervals = previous_config.get("feed_intervals", {})
+                current_feed_intervals = config.get("feed_intervals", {})
+                for feed in sorted(FEEDS):
+                    before = previous_feed_intervals.get(feed)
+                    after = current_feed_intervals.get(feed)
+                    if before != after:
+                        changes.setdefault("feed_intervals", {})[feed] = {
+                            "from": before, "to": after,
+                        }
                 if changes:
                     audit_event("settings_changed", request_id=request_id, changes=changes)
             elif action == "restart_worker":

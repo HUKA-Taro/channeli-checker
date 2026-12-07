@@ -1,5 +1,5 @@
 """Successful upstream contracts: diffs, feed switches and real FCM serialization."""
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import itertools
 import json
 import unittest
@@ -69,10 +69,75 @@ class PollerContractTests(unittest.TestCase):
         for name, replacement in (
             ("metric", lambda *a, **k: None),
             ("enabled", lambda name: True),
+            ("feed_interval", lambda _name: 0),
         ):
             patcher = patch.object(poller, name, replacement)
             patcher.start()
             self.addCleanup(patcher.stop)
+
+    def test_individual_intervals_skip_only_not_yet_due_feeds(self):
+        definitions = poller.feeds()
+        current = datetime(2026, 12, 7, tzinfo=timezone.utc)
+        checked_ages = {"notices": 60, "placement_company": 40, "internship_company": 61}
+        intervals = {"notices": 300, "placement_company": 30, "internship_company": 60}
+        saved = {name: {
+            "url": feed["url"], "checked_at": (current - timedelta(seconds=checked_ages[name])).isoformat(),
+            "records": {"saved": {"hash": "prior"}},
+        } for name, feed in definitions.items()}
+        snapshot = Snapshot()
+        snapshot.upload_blob(json.dumps({"feeds": saved}), overwrite=True)
+        requested = []
+        responses = {}
+        for feed in definitions.values():
+            response = self.response([])
+            response.status_code = 304
+            response.headers = {}
+            responses[feed["url"]] = response
+
+        with patch.object(poller, "now", return_value=current), \
+                patch.object(poller, "feeds", return_value=definitions), \
+                patch.object(poller, "feed_interval", side_effect=intervals.__getitem__), \
+                patch.object(poller.requests, "get", side_effect=lambda url, **_: requested.append(url) or responses[url]):
+            poller.poll_feeds(snapshot)
+
+        self.assertCountEqual(requested, [definitions["placement_company"]["url"],
+                                         definitions["internship_company"]["url"]])
+
+    def test_expired_retry_overrides_feed_interval_but_bad_retry_state_does_not(self):
+        feed = poller.feeds()["notices"]
+        current = datetime(2026, 12, 7, tzinfo=timezone.utc)
+        for retry_until, expected_calls in ((
+                (current - timedelta(seconds=1)).isoformat(), 1), ("bad", 0)):
+            with self.subTest(retry_until=retry_until), \
+                    patch.object(poller, "now", return_value=current), \
+                    patch.object(poller, "feeds", return_value={"notices": feed}), \
+                    patch.object(poller, "feed_interval", return_value=300), \
+                    patch.object(poller.requests, "get") as get:
+                saved = {"url": feed["url"], "checked_at": current.isoformat(),
+                         "retry_until": retry_until, "retry_count": 1,
+                         "records": {"saved": {"hash": "old"}}}
+                response = self.response([])
+                response.status_code = 304
+                response.headers = {}
+                get.return_value = response
+                blob = Snapshot()
+                blob.upload_blob(json.dumps({"feeds": {"notices": saved}}), overwrite=True)
+                poller.poll_feeds(blob)
+                self.assertEqual(get.call_count, expected_calls)
+
+    def test_failed_feed_retry_waits_at_least_its_configured_interval(self):
+        feed = poller.feeds()["notices"]
+        current = datetime(2026, 12, 7, tzinfo=timezone.utc)
+        blob = Snapshot()
+        with patch.object(poller, "now", return_value=current), \
+                patch.object(poller, "feeds", return_value={"notices": feed}), \
+                patch.object(poller, "feed_interval", return_value=300), \
+                patch.object(poller.requests, "get", side_effect=poller.requests.Timeout("temporary")) as get:
+            poller.poll_feeds(blob)
+            saved = json.loads(blob.data)["feeds"]["notices"]
+            self.assertEqual(poller.parse_time(saved["retry_until"]), current + timedelta(seconds=300))
+            poller.poll_feeds(blob)
+            self.assertEqual(get.call_count, 1)
 
     def test_each_feed_baselines_changes_and_deduplicates_with_correct_fcm_payload(self):
         expected = {

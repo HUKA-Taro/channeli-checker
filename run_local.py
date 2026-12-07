@@ -15,10 +15,9 @@ import firebase_admin
 from firebase_admin import credentials
 
 from poller import feeds, poll_feeds
-from runtime_control import RUNTIME, configure_logging, interval, write_json
+from runtime_control import RUNTIME, configure_logging, feed_interval, scheduler_interval, write_json
 
 
-POLL_INTERVAL = 5
 RUNTIME_DIR = RUNTIME
 MAX_CYCLE_RETRY_SECONDS = 60
 
@@ -103,15 +102,15 @@ def poll_worker(snapshot, worker_stop):
             if worker_stop.wait(delay):
                 break
             continue
-        while not worker_stop.is_set() and time.monotonic() - started < interval():
-            worker_stop.wait(min(1, max(0, interval() - (time.monotonic() - started))))
+        while not worker_stop.is_set() and time.monotonic() - started < scheduler_interval():
+            worker_stop.wait(min(1, max(0, scheduler_interval() - (time.monotonic() - started))))
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--run", action="store_true", help="Start using your saved key path.")
-    mode.add_argument("--check", action="store_true", help="Fetch both feeds once without sending alerts.")
+    mode.add_argument("--check", action="store_true", help="Fetch each enabled feed once without sending alerts.")
     mode.add_argument("--firebase-key", type=Path, help="Path to your Firebase Admin key JSON.")
     parser.add_argument("--status-key", type=Path, help="Enable remote pings with a separate Firestore key.")
     parser.add_argument("--status-database", default="checker-status")
@@ -170,7 +169,8 @@ def main():
         except OSError:
             parser.exit(1, "The local checker is already running.\n")
 
-        logging.info("Local checker started. Poll interval: %s seconds.", POLL_INTERVAL)
+        logging.info("Local checker started. Feed intervals: %s",
+                     {name: feed_interval(name) for name in feeds()})
         logging.info("Snapshot: %s", snapshot.path)
         status_stop = threading.Event()
         status_key = args.status_key

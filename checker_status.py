@@ -56,10 +56,10 @@ def mailbox_until_available(key_path, database, stop, service):
 
 
 def publish_heartbeat(client, host_id, feed_state):
-    from runtime_control import settings
+    from runtime_control import max_feed_interval, settings
 
     config = settings()
-    freshness = timedelta(seconds=max(HOST_TTL.total_seconds(), config["interval"] + 120))
+    freshness = timedelta(seconds=max(HOST_TTL.total_seconds(), max_feed_interval(config) + 120))
     feed_state = feed_state if isinstance(feed_state, dict) else {}
     roster = client.document("checker_status/hosts")
     public = client.document("checker_status/public")
@@ -93,9 +93,12 @@ def publish_heartbeat(client, host_id, feed_state):
                     raise ValueError("Missing feed timestamp")
                 if checked.tzinfo is None:
                     checked = checked.replace(tzinfo=timezone.utc)
+                feed_seconds = config.get("feed_intervals", {}).get(name, config["interval"])
                 health[name] = bool(
                     config["feeds"].get(name, True) and not feed.get("retry_count")
-                    and timedelta(0) <= local_now - checked < freshness
+                    and timedelta(0) <= local_now - checked < timedelta(
+                        seconds=max(HOST_TTL.total_seconds(), feed_seconds + 120)
+                    )
                 )
             except (TypeError, ValueError, OverflowError):
                 health[name] = False
@@ -350,6 +353,25 @@ def format_ist(value):
         return str(value)
 
 
+def parse_feed_intervals(entries):
+    parsed = {}
+    for entry in entries or ():
+        name, separator, raw_value = entry.partition("=")
+        if not separator or name not in FEED_NAMES:
+            raise ValueError("Use --feed-interval notices=N, placement_company=N, or internship_company=N")
+        if raw_value.casefold() == "default":
+            parsed[name] = None
+            continue
+        try:
+            value = int(raw_value)
+        except ValueError as error:
+            raise ValueError("Feed interval must be 'default' or a whole number from 1 to 1800") from error
+        if not 1 <= value <= 1800:
+            raise ValueError("Feed interval must be from 1 to 1800 seconds")
+        parsed[name] = value
+    return parsed
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--key", required=True, type=Path)
@@ -359,20 +381,30 @@ def main():
     action.add_argument("--update", action="store_true", help="Ask the homelab to check GitHub for an update now.")
     action.add_argument("--restart-worker", action="store_true", help="Restart the worker without restarting the service.")
     action.add_argument("--defaults", action="store_true", help="Restore five-second polling with all feeds enabled.")
-    action.add_argument("--interval", type=int, help="Persist polling interval in seconds (1–1800).")
+    action.add_argument("--interval", type=int,
+                        help="Set the default polling interval for feeds without an override (1–1800 seconds).")
     action.add_argument("--stats", action="store_true", help="Retrieve statistics, settings and update progress.")
     action.add_argument("--logs", choices=("recent", "all"), help="Download recent or seven-day logs.")
     parser.add_argument("--feed", action="append", help="Persist a feed switch, e.g. notices=off.")
+    parser.add_argument("--feed-interval", action="append",help="Override one feed interval, e.g. notices=300 or placement_company=default.",)
     parser.add_argument("--output", help="Destination ZIP for downloaded logs.")
     args = parser.parse_args()
     if args.interval is not None and not 1 <= args.interval <= 1800:
         parser.error("Interval must be 1–1800 seconds")
-    if args.feed and (args.version or args.update or args.stats or args.logs or args.restart_worker or args.defaults):
-        parser.error("Feed switches can only be combined with --interval")
+    try:
+        parsed_feed_intervals = parse_feed_intervals(args.feed_interval)
+    except ValueError as error:
+        parser.error(str(error))
+    if (args.feed or args.feed_interval) and (
+            args.version or args.update or args.stats or args.logs or args.restart_worker):
+        parser.error("Feed settings can only be combined with polling interval settings")
+    if args.defaults and (args.interval is not None or args.feed or args.feed_interval):
+        parser.error("--defaults cannot be combined with other settings")
 
     try:
         client, ref = mailbox(args.key, args.database)
-        if args.interval is not None or args.stats or args.logs or args.feed or args.restart_worker or args.defaults:
+        args.parsed_feed_intervals = parsed_feed_intervals
+        if args.interval is not None or args.stats or args.logs or args.feed or args.feed_interval or args.restart_worker or args.defaults:
             from remote_commands import execute
             return execute(client, args)
         ref = mailbox_ref(client, "update" if args.update else "status")

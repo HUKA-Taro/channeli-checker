@@ -99,6 +99,8 @@ class FirestoreEmulatorIntegrationTests(unittest.TestCase):
                     (settings_ref, "settings-ci", "settings", {
                         "interval": 15,
                         "feeds": {"notices": False, "placement_company": True},
+                        "feed_intervals": {"placement_company": 300,
+                                           "internship_company": 1800},
                     }),
                     (stats_ref, "stats-ci", "stats", {}),
                     (worker_ref, "worker-ci", "restart_worker", {}),
@@ -123,7 +125,36 @@ class FirestoreEmulatorIntegrationTests(unittest.TestCase):
                 self.assertEqual(saved_settings["interval"], 15)
                 self.assertFalse(saved_settings["feeds"]["notices"])
                 self.assertTrue(saved_settings["feeds"]["placement_company"])
+                self.assertEqual(saved_settings["feed_intervals"], {
+                    "placement_company": 300, "internship_company": 1800,
+                })
                 self.assertTrue((runtime / "restart-worker").exists())
+
+                settings_ref.set({
+                    "request_id": "settings-clear-feed-ci", "requested_at": SERVER_TIMESTAMP,
+                    "state": "pending", "action": "settings",
+                    "feed_intervals": {"placement_company": None},
+                })
+                with patch.object(runtime_control, "_next_cleanup", 0), patch.object(
+                    runtime_control, "audit_event",
+                ):
+                    runtime_control.process_commands(self.client)
+                self.assertEqual(runtime_control.read_json("settings.json")["feed_intervals"], {
+                    "internship_company": 1800,
+                })
+
+                settings_ref.set({
+                    "request_id": "settings-reset-ci", "requested_at": SERVER_TIMESTAMP,
+                    "state": "pending", "action": "settings", "reset": True,
+                })
+                with patch.object(runtime_control, "_next_cleanup", 0), patch.object(
+                    runtime_control, "audit_event",
+                ):
+                    runtime_control.process_commands(self.client)
+                reset_settings = runtime_control.read_json("settings.json")
+                self.assertEqual(reset_settings["interval"], 5)
+                self.assertEqual(reset_settings["feed_intervals"], {})
+                self.assertTrue(runtime_control.enabled("notices"))
 
                 stats_doc = stats_ref.get().to_dict()
                 self.assertEqual(stats_doc["state"], "complete")
@@ -174,7 +205,11 @@ class FirestoreEmulatorIntegrationTests(unittest.TestCase):
             saved = runtime_control.read_json("settings.json")
             for extra in ({"interval": 0}, {"interval": 1801}, {"interval": True},
                           {"interval": "5"}, {"feeds": {"unknown": True}},
-                          {"feeds": {"notices": "false"}}):
+                          {"feeds": {"notices": "false"}},
+                          {"feed_intervals": {"notices": 0}},
+                          {"feed_intervals": {"placement_company": 1801}},
+                          {"feed_intervals": {"unknown": 30}},
+                          {"feed_intervals": {"notices": True}}):
                 with self.subTest(extra=extra):
                     ref.set({"request_id": uuid4().hex, "requested_at": SERVER_TIMESTAMP,
                              "state": "pending", "action": "settings", **extra})

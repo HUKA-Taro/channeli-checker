@@ -117,6 +117,9 @@ class RuntimeTests(unittest.TestCase):
         self.root = Path(self.temp.name)
         self.patch = patch.object(control, "RUNTIME", self.root)
         self.patch.start()
+        poller_schedule = patch.object(poller, "feed_interval", return_value=0)
+        poller_schedule.start()
+        self.addCleanup(poller_schedule.stop)
     def tearDown(self):
         audit = logging.getLogger("checker.audit")
         for handler in tuple(audit.handlers):
@@ -138,9 +141,70 @@ class RuntimeTests(unittest.TestCase):
             with self.subTest(saved=saved):
                 control.write_json("settings.json", {"interval": saved})
                 self.assertEqual(control.interval(), expected)
+
+    def test_feed_interval_overrides_and_scheduler_use_active_feed_rates(self):
+        control.write_json("settings.json", {
+            "interval": 60,
+            "feeds": {},
+            "feed_intervals": {"notices": 300, "placement_company": 30,
+                               "internship_company": 1800, "unknown": 1,
+                               "bad": True},
+        })
+        self.assertEqual(control.feed_interval("notices"), 300)
+        self.assertEqual(control.feed_interval("placement_company"), 30)
+        self.assertEqual(control.feed_interval("internship_company"), 1800)
+        self.assertEqual(control.scheduler_interval(), 30)
+        self.assertEqual(control.max_feed_interval(), 1800)
+        control.write_json("settings.json", {
+            "interval": 60, "feeds": {"notices": False, "placement_company": False},
+            "feed_intervals": {"notices": 300, "placement_company": 30},
+        })
+        self.assertEqual(control.scheduler_interval(), 60)
+        self.assertEqual(control.max_feed_interval(), 60)
+
+    def test_single_feed_override_falls_back_to_shared_default_when_cleared(self):
+        control.write_json("settings.json", {
+            "interval": 15, "feeds": {}, "feed_intervals": {"notices": 300},
+        })
+        self.assertEqual(control.feed_interval("notices"), 300)
+        self.assertEqual(control.feed_interval("placement_company"), 15)
+
+    def test_feed_intervals_change_request_schedule_without_changing_other_feeds(self):
+        current = datetime(2026, 12, 7, tzinfo=timezone.utc)
+        definitions = poller.feeds()
+        saved = {name: {
+            "url": feed["url"],
+            "checked_at": (current - timedelta(seconds=age)).isoformat(),
+            "records": {"saved": {"hash": "old"}},
+        } for name, feed, age in (
+            ("notices", definitions["notices"], 60),
+            ("placement_company", definitions["placement_company"], 40),
+            ("internship_company", definitions["internship_company"], 61),
+        )}
+        control.write_json("settings.json", {
+            "interval": 5, "feeds": {},
+            "feed_intervals": {"notices": 300, "placement_company": 30,
+                               "internship_company": 60},
+        })
+        blob = Snapshot()
+        blob.upload_blob(json.dumps({"feeds": saved}), overwrite=True)
+        requested = []
+        with patch.object(poller, "now", return_value=current), \
+                patch.object(poller, "requests") as requests, \
+                patch.object(poller, "send_push"):
+            with patch.object(poller, "feed_interval", side_effect=control.feed_interval):
+                requests.get.side_effect = lambda url, **kwargs: (
+                    requested.append(url) or SimpleNamespace(
+                        status_code=304, headers={}, raise_for_status=lambda: None,
+                        json=lambda: None,
+                    )
+                )
+                poller.poll_feeds(blob)
+        self.assertCountEqual(requested, [definitions["placement_company"]["url"],
+                                         definitions["internship_company"]["url"]])
     def test_malformed_settings_use_safe_defaults(self):
         control.write_json("settings.json", ["bad"])
-        self.assertEqual(control.settings(), {"interval": 5, "feeds": {}})
+        self.assertEqual(control.settings(), {"interval": 5, "feeds": {}, "feed_intervals": {}})
         self.assertEqual(control.interval(), 5)
         self.assertTrue(control.enabled("notices"))
         control.write_json("settings.json", {
@@ -148,7 +212,7 @@ class RuntimeTests(unittest.TestCase):
             "feeds": {"notices": "off", "placement_company": False},
         })
         self.assertEqual(control.settings(), {
-            "interval": 5, "feeds": {"placement_company": False},
+            "interval": 5, "feeds": {"placement_company": False}, "feed_intervals": {},
         })
     def test_disabled_feed_preserves_snapshot_without_network(self):
         control.write_json("settings.json", {"feeds": {"notices": False, "placement_company": False, "internship_company": False}})
@@ -271,7 +335,7 @@ class RuntimeTests(unittest.TestCase):
                 raise OSError("temporary")
             snapshot.data = b'{"feeds":{}}'
         with patch.object(local, "poll_feeds", side_effect=poll_once), \
-             patch.object(local, "interval", return_value=5):
+             patch.object(local, "scheduler_interval", return_value=5):
             local.poll_worker(snapshot, stop)
         self.assertEqual(attempts, 2)
         self.assertEqual(control.read_json("worker-health.json")["cycles"], 1)
@@ -647,10 +711,10 @@ class RuntimeTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "forward update"):
                 supervisor.stage_update("current")
     def test_worker_watchdog_allows_configured_interval_and_detects_stalls(self):
-        with patch.object(supervisor, "interval", return_value=5):
+        with patch.object(supervisor, "scheduler_interval", return_value=5):
             self.assertFalse(supervisor.worker_health_stale({"last_cycle_at": 800}, now=1000))
             self.assertTrue(supervisor.worker_health_stale({"last_cycle_at": 600}, now=1000))
-        with patch.object(supervisor, "interval", return_value=1800):
+        with patch.object(supervisor, "scheduler_interval", return_value=1800):
             self.assertFalse(supervisor.worker_health_stale({"last_cycle_at": 1000}, now=2800))
             self.assertTrue(supervisor.worker_health_stale({"last_cycle_at": 800}, now=2800))
         self.assertTrue(supervisor.worker_health_stale({"last_cycle_at": "bad"}, now=1000))
