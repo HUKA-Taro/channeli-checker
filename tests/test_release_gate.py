@@ -70,3 +70,17 @@ class ReleaseGateTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     resolve_baseline("v1.1.11")
                 fetch.assert_not_called()
+
+    def test_baseline_fetch_uses_available_github_token(self):
+        release = {"tag_name": "v1.1.11", "draft": False, "prerelease": False,
+                   "published_at": "2026-12-07T01:00:00Z"}
+        with patch.dict("os.environ", {"GITHUB_TOKEN": "test-token"}), \
+                patch("tools.release_baseline.urlopen", return_value=io.BytesIO(
+                    json.dumps(release).encode()
+                )) as urlopen, \
+                patch("tools.release_baseline.subprocess.run") as fetch, \
+                patch("tools.release_baseline.subprocess.check_output", return_value="a" * 40):
+            self.assertEqual(resolve_baseline("v1.1.11"), "v1.1.11")
+        request = urlopen.call_args.args[0]
+        self.assertEqual(request.get_header("Authorization"), "Bearer test-token")
+        fetch.assert_called_once()

@@ -1,6 +1,7 @@
 """Resolve and fetch the published baseline before isolated lifecycle tests."""
 import argparse
 import json
+import os
 import re
 import subprocess
 from urllib.request import Request, urlopen
@@ -10,9 +11,13 @@ def resolve_baseline(ref):
     if ref != "latest" and not re.fullmatch(r"v\d+\.\d+\.\d+", ref):
         raise ValueError("Baseline must be a stable vMAJOR.MINOR.PATCH tag")
     endpoint = "latest" if ref == "latest" else "tags/" + ref
+    headers = {"User-Agent": "Checker-release-qualification"}
+    token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
+    if token:
+        headers["Authorization"] = "Bearer " + token
     req = Request(
         "https://api.github.com/repos/HUKA-Taro/channeli-checker/releases/" + endpoint,
-        headers={"User-Agent": "Checker-release-qualification"},
+        headers=headers,
     )
     with urlopen(req, timeout=30) as response:
         release = json.load(response)
