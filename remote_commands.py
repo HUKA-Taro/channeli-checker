@@ -7,6 +7,7 @@ import time
 from uuid import uuid4
 from google.cloud.firestore import SERVER_TIMESTAMP
 from google.api_core.exceptions import AlreadyExists, FailedPrecondition
+from runtime_control import COMMAND_LEASE_SECONDS
 
 
 def json_value(value):
@@ -108,6 +109,9 @@ def _request_control_status(client, ref, kind):
         "status_request_id": request_id,
         "status_request_kind": kind,
         "status_requested_at": SERVER_TIMESTAMP,
+        "status_response_request_id": None,
+        "status_responded_at": None,
+        "status_response": None,
     }
     if snapshot.exists:
         ref.update(fields, option=client.write_option(last_update_time=snapshot.update_time), **options)
@@ -249,14 +253,22 @@ def execute(client, args):
                 if interval_command.get("feed_intervals"):
                     command["feed_intervals"] = interval_command["feed_intervals"]
         if args.feed:
+            from checker_status import INTERVAL_FEEDS
             feeds = {}
             for entry in args.feed:
                 name, _, value = entry.partition("=")
-                if name not in {"notices", "placement_company", "internship_company"} or value not in {"on", "off"}:
-                    raise ValueError("Use --feed notices=on/off, placement_company=on/off or internship_company=on/off")
-                feeds[name] = value == "on"
+                canonical_name = INTERVAL_FEEDS.get(name.casefold())
+                if canonical_name is None or value not in {"on", "off"}:
+                    raise ValueError(
+                        "Use --feed notices=on/off, placement=on/off "
+                        "(or placement_company=on/off), or internship=on/off "
+                        "(or internship_company=on/off)"
+                    )
+                if canonical_name in feeds:
+                    raise ValueError(f"Feed {canonical_name} was specified more than once")
+                feeds[canonical_name] = value == "on"
             command["feeds"] = feeds
-    from checker_status import mailbox_ref
+    from checker_status import fresh_mailbox_request_fields, mailbox_ref
     ref = mailbox_ref(client, mailbox_name)
     previous_snapshot = ref.get(**options)
     previous = previous_snapshot.to_dict() or {}
@@ -264,17 +276,29 @@ def execute(client, args):
         prior_result = previous.get("result", {})
         command["previous_chunks"] = int(prior_result.get("chunks", 0)) if isinstance(prior_result, dict) else 0
         command["chunks_available"] = False
-    busy = previous.get("state") in {"pending", "running"}
-    requested = previous.get("requested_at")
-    if busy and requested is not None:
-        busy = (isinstance(requested, datetime)
-                and datetime.now(timezone.utc) - requested
-                < timedelta(seconds=max(180, getattr(args, "mailbox_timeout_seconds", 0) + 60)))
+    state = previous.get("state")
+    busy = state in {"pending", "running"}
+    if busy:
+        started = previous.get("started_at") if state == "running" else None
+        requested = started if isinstance(started, datetime) else previous.get("requested_at")
+        if isinstance(requested, datetime):
+            requested = requested if requested.tzinfo else requested.replace(tzinfo=timezone.utc)
+            mailbox_wait = max(0, getattr(args, "mailbox_timeout_seconds", 0))
+            threshold = (
+                max(COMMAND_LEASE_SECONDS + 60, mailbox_wait + 60)
+                if state == "running"
+                else max(180, mailbox_wait + 60)
+            )
+            snapshot_time = _snapshot_time(previous_snapshot)
+            now_seconds = time.time() if snapshot_time is None else snapshot_time
+            busy = now_seconds - requested.timestamp() < threshold
     if busy:
         raise ValueError(f"The {mailbox_name} mailbox is already busy; retry after its current request finishes")
     try:
         if previous_snapshot.exists:
-            ref.update(command,
+            # Clear every old field omitted by this request while retaining the
+            # update-time guard against concurrent mailbox submissions.
+            ref.update(fresh_mailbox_request_fields(command, previous),
                        option=client.write_option(last_update_time=previous_snapshot.update_time),
                        **options)
         else:

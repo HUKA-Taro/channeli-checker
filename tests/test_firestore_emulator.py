@@ -225,6 +225,54 @@ class FirestoreEmulatorIntegrationTests(unittest.TestCase):
                 {"placement_company": 120},
             )
 
+    def test_fresh_settings_request_deletes_old_fields_with_firestore_precondition(self):
+        ref = checker_status.mailbox_ref(self.client, "settings")
+        ref.set({
+            "request_id": "stale-settings",
+            "requested_at": SERVER_TIMESTAMP,
+            "action": "settings",
+            "state": "complete",
+            "reset": True,
+            "interval": 60,
+            "feeds": {"internship_company": True},
+            "feed_intervals": {"placement_company": 300, "internship_company": 600},
+            "future_mailbox_field": "old value",
+            "result": {"interval": 60},
+            "error": "stale error",
+        })
+        previous = ref.get(timeout=5)
+        command = {
+            "request_id": f"fresh-settings-{uuid4().hex}",
+            "requested_at": SERVER_TIMESTAMP,
+            "action": "settings",
+            "state": "pending",
+            "reset": True,
+        }
+        ref.update(
+            checker_status.fresh_mailbox_request_fields(command, previous.to_dict()),
+            option=self.client.write_option(last_update_time=previous.update_time),
+            timeout=5,
+            retry=None,
+        )
+        pending = ref.get(timeout=5).to_dict()
+        self.assertTrue(pending["reset"])
+        for field in ("interval", "feeds", "feed_intervals", "future_mailbox_field",
+                      "result", "error"):
+            with self.subTest(field=field):
+                self.assertNotIn(field, pending)
+
+        with patch.dict(os.environ, {"CHECKER_MANAGED": "1"}), \
+                patch.object(runtime_control, "audit_event"):
+            runtime_control.process_commands(self.client)
+        completed = ref.get(timeout=5).to_dict()
+        self.assertEqual(completed["state"], "complete")
+        self.assertEqual(completed["result"], {
+            "interval": 5, "feeds": {}, "feed_intervals": {},
+        })
+        self.assertEqual(runtime_control.settings(), {
+            "interval": 5, "feeds": {}, "feed_intervals": {},
+        })
+
     def test_power_cadence_and_timed_module_controls_use_native_firestore_timestamps(self):
         power_ref = checker_status.mailbox_ref(self.client, "power")
         power_ref.delete()

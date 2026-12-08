@@ -59,11 +59,23 @@ class UpdateRequestTests(unittest.TestCase):
         self.assertEqual(request["request_id"], "new-request")
         self.assertEqual(request["action"], "version")
         self.assertEqual(request["state"], "pending")
-        self.assertIsNone(request["responded_at"])
-        for field in ("version", "commit", "bootstrap_version", "bootstrap_commit",
-                      "update_status", "result", "error", "error_code", "feeds"):
+        for field in ("started_at", "completed_at", "responded_at", "version", "commit",
+                      "bootstrap_version", "bootstrap_commit",
+                      "update_status", "update_state", "progress_updated_at", "result",
+                      "error", "error_code", "managed", "feeds"):
             with self.subTest(field=field):
                 self.assertIsNone(request[field])
+
+    def test_new_status_request_deletes_unrecognized_old_mailbox_fields(self):
+        request = checker_status.status_mailbox_request("new-request", "version")
+        fields = checker_status.fresh_mailbox_request_fields(request, {
+            "request_id": "old-request",
+            "legacy_reply_field": "stale",
+            "managed": True,
+        })
+        self.assertIs(fields["legacy_reply_field"], checker_status.DELETE_FIELD)
+        self.assertIsNone(fields["managed"])
+        self.assertEqual(fields["request_id"], "new-request")
 
     def test_stale_response_timestamp_does_not_complete_pending_request(self):
         reply = {
