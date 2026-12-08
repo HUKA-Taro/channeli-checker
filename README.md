@@ -319,7 +319,7 @@ Checker CI runs dependency checks, Python compilation, module import checks, and
 
 Windows skips tests that require Linux process and file-permission behavior. CI’s Linux jobs run those tests. Emulator tests also skip in a plain local unit run unless a Firestore emulator and the test environment are configured. The lifecycle scenarios additionally require Linux and a published baseline release; see `tools/local_qualification.py` and `tests/lifecycle/qualify.py` for the supported qualification setup.
 
-The workflow currently runs for branch pushes, pull requests targeting `main`, manual dispatch, and version-tag pushes. A separate `checks-passed` job requires the Linux, Windows, and complete release-qualification groups to succeed. The repository requires changes to `main` through a PR and the required check. A green branch run proves that commit passed; after merging, verify checks on the exact resulting `main` commit before creating a release.
+The workflow runs for branch pushes, pull requests targeting `main`, and manual dispatch. It does not run when a version tag is pushed; qualify the exact `main` commit before publishing a release. A separate `checks-passed` job requires the Linux, Windows, and complete release-qualification groups to succeed. The repository requires changes to `main` through a PR and the required check. A green branch run proves that commit passed; after merging, verify checks on the exact resulting `main` commit before creating a release.
 
 ## Keep private files private
 
