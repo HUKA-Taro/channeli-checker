@@ -56,6 +56,36 @@ def mailbox(key_path, database):
     return client, mailbox_ref(client, "status")
 
 
+def mailbox_reply_ready(reply, request_id):
+    """A stale response timestamp cannot complete a newer pending request."""
+    return (
+        isinstance(reply, dict)
+        and reply.get("request_id") == request_id
+        and reply.get("state") == "complete"
+        and bool(reply.get("responded_at"))
+    )
+
+
+def status_mailbox_request(request_id, action):
+    """Build a fresh request without exposing the previous reply as current."""
+    return {
+        "request_id": request_id,
+        "requested_at": SERVER_TIMESTAMP,
+        "action": action,
+        "state": "pending",
+        "responded_at": None,
+        "version": None,
+        "commit": None,
+        "bootstrap_version": None,
+        "bootstrap_commit": None,
+        "update_status": None,
+        "result": None,
+        "error": None,
+        "error_code": None,
+        "feeds": None,
+    }
+
+
 def _timestamp_seconds(value):
     if isinstance(value, datetime):
         return (value if value.tzinfo else value.replace(tzinfo=timezone.utc)).timestamp()
@@ -756,8 +786,8 @@ def main():
         request_id = uuid4().hex
         start = time.monotonic()
         requested_action = "update" if args.update else "version" if args.version else "status"
-        request = {"request_id": request_id, "requested_at": SERVER_TIMESTAMP,
-                   "action": requested_action, "state": "pending"}
+        # Firestore update() retains omitted fields, so clear the old reply.
+        request = status_mailbox_request(request_id, requested_action)
         try:
             if existing.exists:
                 ref.update(
@@ -773,7 +803,7 @@ def main():
             reply = ref.get(**RPC_OPTIONS).to_dict() or {}
             if reply.get("request_id") != request_id:
                 parser.exit(1, "A newer request replaced this mailbox request. Retry when it finishes.\n")
-            if reply.get("responded_at"):
+            if mailbox_reply_ready(reply, request_id):
                 elapsed = time.monotonic() - start
                 print(f"Checker replied in {elapsed:.1f}s (includes waiting for its mailbox check).")
                 if args.version:
