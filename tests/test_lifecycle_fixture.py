@@ -32,7 +32,7 @@ class LifecycleFixtureTests(unittest.TestCase):
             (installed / "run_homelab.py").write_text("# installed launcher\n")
             (proposed / "package").mkdir()
             (proposed / "package" / "__init__.py").write_text("value = 1\n")
-            case = qualify.ReleaseQualification("test_upgrade_features_recovery_and_installed_restart")
+            case = qualify.ReleaseQualification("test_candidate_failures_and_runtime_rollback")
             case.origin, case.installed, case.version = origin, installed, 0
             case.services = SimpleNamespace(latest="")
             with patch.object(qualify, "ROOT", proposed):
@@ -62,7 +62,7 @@ class LifecycleFixtureTests(unittest.TestCase):
             self.assertTrue(qualify.ReleaseQualification.healthy(subject))
 
     def test_persistence_assertions_detect_lost_snapshots_and_defaulted_settings(self):
-        case = qualify.ReleaseQualification("test_upgrade_features_recovery_and_installed_restart")
+        case = qualify.ReleaseQualification("test_candidate_failures_and_runtime_rollback")
         case.snapshot_marker = "distinctive-marker"
         case.persisted_settings = {"interval": 7, "feeds": {"notices": False}}
         state = {"settings.json": case.persisted_settings,
