@@ -10,6 +10,29 @@ from tests.test_runtime import load_bootstrap
 
 @unittest.skipUnless(os.name == "posix", "Installed bootstrap recovery is Linux-only")
 class RestartConfirmationTests(unittest.TestCase):
+    def test_confirmation_does_not_require_heartbeat_when_module_is_disabled(self):
+        bootstrap = load_bootstrap()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            with (patch.object(bootstrap, "ROOT", root),
+                  patch.object(bootstrap, "SOURCE_ROOT", root),
+                  patch.object(bootstrap, "RUNTIME", root),
+                  patch.object(bootstrap, "_heartbeat_confirmation_required", return_value=False),
+                  patch.object(bootstrap.time, "monotonic", return_value=0)):
+                bootstrap.write_json("restart-confirmation.json", {
+                    "candidate": str(root), "version": "v1.1.7",
+                })
+                bootstrap.write_json("settings.json", {"feeds": {
+                    name: False for name in ("notices", "placement_company", "internship_company")
+                }})
+                bootstrap.write_json("worker-health.json", {
+                    "pid": 12, "cycles": 1, "last_cycle_at": time.time(),
+                })
+                bootstrap.confirm_installed_restart(root, {"worker_pid": 12})
+                pending = bootstrap.read_json("restart-confirmation.json")
+        self.assertEqual(pending.get("observed_worker_pid"), 12)
+        self.assertEqual(pending.get("observation_started"), 0)
+
     def test_recovered_runtime_clears_mismatched_restart_target(self):
         bootstrap = load_bootstrap()
         with tempfile.TemporaryDirectory() as directory:

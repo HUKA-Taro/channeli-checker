@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import tempfile
 import threading
+import time
 import unittest
 from unittest.mock import patch
 import sys
@@ -155,7 +156,7 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual(control.feed_interval("internship_company"), 1800)
         self.assertEqual(control.scheduler_interval(), 30)
         self.assertEqual(control.max_feed_interval(), 1800)
-        control.write_json("settings.json", {
+        control.write_settings({
             "interval": 60, "feeds": {"notices": False, "placement_company": False},
             "feed_intervals": {"notices": 300, "placement_company": 30},
         })
@@ -168,6 +169,107 @@ class RuntimeTests(unittest.TestCase):
         })
         self.assertEqual(control.feed_interval("notices"), 300)
         self.assertEqual(control.feed_interval("placement_company"), 15)
+
+    def test_supervisor_cadences_are_bounded_and_timed_modules_restore(self):
+        now = time.time()
+        config = control.normalize_service_config({
+            "cadences": {
+                "power_mailbox": 15, "mailboxes": 3600, "heartbeat": 900,
+                "app_versions": 86400, "checker_updates": 300,
+            },
+            "modules": {"heartbeat": False},
+            "module_resume_at": {"heartbeat": now + 432000},
+        }, now=now)
+        self.assertEqual(config["cadences"], {
+            "power_mailbox": 15, "mailboxes": 3600, "heartbeat": 900,
+            "app_versions": 86400, "checker_updates": 300,
+        })
+        self.assertFalse(config["modules"]["heartbeat"])
+        self.assertIn("heartbeat", config["module_resume_at"])
+
+        expired = control.normalize_service_config({
+            **config, "module_resume_at": {"heartbeat": now - 1},
+        }, now=now)
+        self.assertTrue(expired["modules"]["heartbeat"])
+        self.assertNotIn("heartbeat", expired["module_resume_at"])
+        bounded = control.normalize_service_config({
+            "cadences": {"power_mailbox": 14, "checker_updates": 86401},
+        }, now=now)
+        self.assertEqual(bounded["cadences"]["power_mailbox"], 60)
+        self.assertEqual(bounded["cadences"]["checker_updates"], 3600)
+
+    def test_local_service_reads_wait_for_supervisor_before_expiring_module_timer(self):
+        now = time.time()
+        control.write_json("service-config.json", {
+            "modules": {"heartbeat": False},
+            "module_resume_at": {"heartbeat": now - 1},
+        })
+        config = control.service_config()
+        self.assertFalse(config["modules"]["heartbeat"])
+        self.assertIn("heartbeat", config["module_resume_at"])
+
+        refreshed = control.normalize_service_config({
+            "modules": {"heartbeat": False},
+            "module_resume_at": {"heartbeat": now + 3600},
+        }, now=now)
+        control.write_service_config(refreshed)
+        config = control.service_config()
+        self.assertFalse(config["modules"]["heartbeat"])
+        self.assertGreater(config["module_resume_at"]["heartbeat"], now)
+
+    def test_malformed_and_overlong_module_timers_are_discarded_safely(self):
+        now = time.time()
+        saved = control.normalize_service_config({
+            "modules": {"heartbeat": False, "app_versions": False},
+            "module_resume_at": {
+                "heartbeat": float("nan"),
+                "app_versions": now + control.MAX_TIMED_MODULE_SECONDS + 1,
+            },
+        }, now=now)
+        self.assertFalse(saved["modules"]["heartbeat"])
+        self.assertFalse(saved["modules"]["app_versions"])
+        self.assertEqual(saved["module_resume_at"], {})
+
+    def test_service_config_persists_without_changing_feed_settings(self):
+        control.write_json("settings.json", {
+            "interval": 5, "feeds": {"notices": False},
+            "feed_intervals": {"placement_company": 60},
+        })
+        control.write_service_config({
+            "cadences": {"heartbeat": 60},
+            "modules": {"heartbeat": False},
+        })
+        self.assertFalse(control.service_config()["modules"]["heartbeat"])
+        self.assertFalse(control.enabled("notices"))
+        self.assertEqual(control.feed_interval("placement_company"), 60)
+
+    def test_feed_interval_sidecar_survives_legacy_settings_rewrite(self):
+        control.write_json("settings.json", {
+            "interval": 5, "feeds": {"notices": True},
+            "feed_intervals": {"placement_company": 60},
+        })
+        migrated = control.settings()
+        self.assertEqual(migrated["feed_intervals"], {"placement_company": 60})
+        self.assertTrue((self.root / control.FEED_INTERVAL_SIDECAR).is_file())
+        self.assertEqual(control.settings()["interval"], 5)
+        legacy_mirror = control.read_json("settings.json")
+        self.assertEqual(legacy_mirror["interval"], 60)
+        self.assertTrue(legacy_mirror["feed_intervals_sidecar"])
+
+        # v1.1.11 rewrites the shared settings file without knowing feed_intervals.
+        control.write_json("settings.json", {
+            "interval": 15, "feeds": {"notices": False},
+        })
+        restored = control.settings()
+        self.assertEqual(restored["interval"], 15)
+        self.assertFalse(restored["feeds"]["notices"])
+        self.assertEqual(restored["feed_intervals"], {"placement_company": 60})
+        self.assertTrue(control.read_json("settings.json")["feed_intervals_sidecar"])
+
+        control.write_json("settings.json", {"interval": 5, "feeds": {}})
+        reset_by_old_client = control.settings()
+        self.assertEqual(reset_by_old_client["interval"], 5)
+        self.assertEqual(reset_by_old_client["feed_intervals"], {"placement_company": 60})
 
     def test_feed_intervals_change_request_schedule_without_changing_other_feeds(self):
         current = datetime(2026, 12, 7, tzinfo=timezone.utc)
@@ -328,16 +430,20 @@ class RuntimeTests(unittest.TestCase):
         snapshot = Snapshot()
         stop = StopAfterWaits(2)
         attempts = 0
-        def poll_once(snapshot):
+        baseline_calls = []
+        def poll_once(snapshot, *, baseline_feeds):
             nonlocal attempts
             attempts += 1
+            baseline_calls.append(set(baseline_feeds))
             if attempts == 1:
                 raise OSError("temporary")
             snapshot.data = b'{"feeds":{}}'
+            return {"notices"}
         with patch.object(local, "poll_feeds", side_effect=poll_once), \
              patch.object(local, "scheduler_interval", return_value=5):
             local.poll_worker(snapshot, stop)
         self.assertEqual(attempts, 2)
+        self.assertEqual(baseline_calls[0], baseline_calls[1])
         self.assertEqual(control.read_json("worker-health.json")["cycles"], 1)
     def test_mailbox_initialization_retries_transient_failure(self):
         expected = (object(), object())
@@ -350,13 +456,37 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual((client, ref), expected)
         self.assertEqual(initialize.call_count, 2)
     def test_app_version_publisher_retries_after_unexpected_cycle_error(self):
-        stop = StopAfterWaits(2)
+        class FastForwardStop:
+            def __init__(self):
+                self.waits = 0
+                self.clock = [1000.0]
+            def is_set(self):
+                return self.waits >= 2
+            def wait(self, seconds):
+                self.waits += 1
+                self.clock[0] += 300 if self.waits == 1 else seconds
+                return self.is_set()
+
+        stop = FastForwardStop()
         client = object()
         with patch.object(checker_status, "mailbox_until_available", return_value=(client, object())), \
+                patch.object(checker_status.time, "monotonic", side_effect=lambda: stop.clock[0]), \
              patch.object(app_versions, "publish_versions", side_effect=[RuntimeError("temporary"), 0]) as publish:
             checker_status.publish_app_versions("unused", "checker-status", stop)
         self.assertEqual(publish.call_count, 2)
         self.assertEqual(publish.call_args_list[0].args, (client,))
+
+    def test_app_version_publisher_respects_saved_cadence_after_worker_restart(self):
+        control.write_service_config({"cadences": {"app_versions": 300}})
+        control.write_json("app-version-schedule.json", {
+            "last_attempt_at": time.time() - 100,
+            "rate_limit_until": 0,
+        })
+        stop = StopAfterWaits(1)
+        with patch.object(checker_status, "mailbox_until_available", return_value=(object(), object())), \
+                patch.object(app_versions, "publish_versions") as publish:
+            checker_status.publish_app_versions("unused", "checker-status", stop)
+        publish.assert_not_called()
     def test_github_rate_limit_sets_a_bounded_policy_retry(self):
         headers = Message()
         headers["X-RateLimit-Remaining"] = "0"
@@ -674,12 +804,27 @@ class RuntimeTests(unittest.TestCase):
             "requested_at": started, "action": "restart_worker",
         })
         with patch.dict(os.environ, {"CHECKER_MANAGED": "1"}), \
-             patch.object(control, "cleanup_exports"), \
+             patch.object(control, "cleanup_exports") as cleanup, \
              patch.object(checker_status, "mailbox_ref", side_effect=lambda client, name: refs[name]):
             control.process_commands(FakeMailboxClient())
+        cleanup.assert_not_called()
         self.assertEqual(refs["logs"].data["state"], "failed")
         self.assertEqual(refs["logs"].data["error"], "Command execution lease expired")
         self.assertEqual(refs["worker"].data["state"], "failed")
+
+    def test_normal_mailbox_request_remains_valid_for_configured_slow_poll(self):
+        started = datetime.now(timezone.utc) - timedelta(seconds=3601)
+        control.write_service_config({"cadences": {"mailboxes": 3600}})
+        refs = {name: FakeMailboxRef() for name in ("settings", "worker", "logs")}
+        refs["stats"] = FakeMailboxRef({
+            "state": "pending", "request_id": "MOCK-SLOW-STATS",
+            "requested_at": started, "action": "stats",
+        })
+        with patch.dict(os.environ, {"CHECKER_MANAGED": "1"}), \
+                patch.object(control, "cleanup_exports"), \
+                patch.object(checker_status, "mailbox_ref", side_effect=lambda client, name: refs[name]):
+            control.process_commands(FakeMailboxClient())
+        self.assertEqual(refs["stats"].data["state"], "complete")
     def test_remote_settings_command_persists_and_audits_changed_values(self):
         requested_at = datetime.now(timezone.utc)
         refs = {name: FakeMailboxRef() for name in ("stats", "worker", "logs")}

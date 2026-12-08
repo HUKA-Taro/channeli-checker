@@ -11,6 +11,34 @@ from tests.test_runtime import load_bootstrap_updater
 
 
 class CandidateObservationTests(unittest.TestCase):
+    def test_candidate_startup_deadline_excludes_time_intentionally_paused(self):
+        updater = load_bootstrap_updater()
+        deadline = updater.ActiveDeadline(900, started=0)
+        self.assertFalse(deadline.expired(600, paused=True))
+        self.assertFalse(deadline.expired(1000, paused=True))
+        self.assertFalse(deadline.expired(2500, paused=False))
+        self.assertTrue(deadline.expired(2800, paused=False))
+
+    def test_candidate_validation_respects_explicitly_disabled_heartbeat(self):
+        updater = load_bootstrap_updater()
+        with tempfile.TemporaryDirectory() as directory:
+            candidate = Path(directory).resolve()
+            state = {
+                "bootstrap-ready-test.json": {"token": "test", "pid": 1,
+                    "release": str(candidate), "supervisor_pid": 2, "worker_pid": 3},
+                "active-release.json": {"path": str(candidate)},
+                "active-bootstrap.json": {"path": str(candidate)},
+                "supervisor-ready.json": {"pid": 2, "worker_pid": 3},
+                "worker-health.json": {"pid": 3, "cycles": 2, "last_cycle_at": 990},
+                "firestore-heartbeat.json": {},
+            }
+            process = SimpleNamespace(pid=1, poll=lambda: None)
+            with patch.object(updater, "read_json", side_effect=lambda name: state.get(name, {})), \
+                    patch.object(updater, "enabled_feeds_healthy", return_value=True), \
+                    patch.object(updater, "service_module_enabled", return_value=False), \
+                    patch.object(updater.time, "time", return_value=1000):
+                self.assertTrue(updater.candidate_is_healthy(process, "test", candidate))
+
     def test_requires_short_candidate_check_and_advancing_cycles(self):
         updater = load_bootstrap_updater()
         observation = updater.CandidateObservation()
@@ -38,6 +66,29 @@ class CandidateObservationTests(unittest.TestCase):
         self.assertFalse(observation.observe(True, {"pid": 10, "cycles": 2}, 30))
         self.assertFalse(observation.observe(True, {"pid": 10, "cycles": 3}, 31))
         self.assertTrue(observation.observe(True, {"pid": 10, "cycles": 4}, 60))
+
+    @unittest.skipUnless(os.name == "posix", "Managed bootstrap paths are Linux-only")
+    def test_candidate_heartbeat_age_uses_configured_heartbeat_cadence(self):
+        updater = load_bootstrap_updater()
+        with tempfile.TemporaryDirectory() as directory:
+            candidate = Path(directory).resolve()
+            state = {
+                "bootstrap-ready-test.json": {"token": "test", "pid": 1,
+                    "release": str(candidate), "supervisor_pid": 2, "worker_pid": 3},
+                "active-release.json": {"path": str(candidate)},
+                "active-bootstrap.json": {"path": str(candidate)},
+                "supervisor-ready.json": {"pid": 2, "worker_pid": 3},
+                "worker-health.json": {"pid": 3, "cycles": 2, "last_cycle_at": 990},
+                "firestore-heartbeat.json": {"pid": 3, "at": 800},
+            }
+            process = SimpleNamespace(pid=1, poll=lambda: None)
+            with patch.object(updater, "read_json", side_effect=lambda name: state.get(name, {})), \
+                    patch.object(updater, "enabled_feeds_healthy", return_value=True), \
+                    patch.object(updater, "heartbeat_freshness_seconds", return_value=1800), \
+                    patch.object(updater.time, "time", return_value=1000):
+                self.assertTrue(updater.candidate_is_healthy(process, "test", candidate))
+                with patch.object(updater, "heartbeat_freshness_seconds", return_value=90):
+                    self.assertFalse(updater.candidate_is_healthy(process, "test", candidate))
 
     @unittest.skipUnless(os.name == "posix", "Managed bootstrap paths are Linux-only")
     def test_readiness_rejects_missing_stale_or_wrong_worker_heartbeat(self):
@@ -68,6 +119,29 @@ class CandidateObservationTests(unittest.TestCase):
                 self.assertFalse(updater.candidate_is_healthy(process, "test", candidate))
                 state["settings.json"] = {"interval": 600}
                 self.assertTrue(updater.candidate_is_healthy(process, "test", candidate))
+
+    @unittest.skipUnless(os.name == "posix", "Managed bootstrap paths are Linux-only")
+    def test_candidate_accepts_heartbeat_age_for_configured_slow_cadence(self):
+        updater = load_bootstrap_updater()
+        with tempfile.TemporaryDirectory() as directory:
+            candidate = Path(directory).resolve()
+            state = {
+                "bootstrap-ready-test.json": {"token": "test", "pid": 1,
+                    "release": str(candidate), "supervisor_pid": 2, "worker_pid": 3},
+                "active-release.json": {"path": str(candidate)},
+                "active-bootstrap.json": {"path": str(candidate)},
+                "supervisor-ready.json": {"pid": 2, "worker_pid": 3},
+                "worker-health.json": {"pid": 3, "cycles": 2, "last_cycle_at": 990},
+                "firestore-heartbeat.json": {"pid": 3, "at": 800},
+            }
+            process = SimpleNamespace(pid=1, poll=lambda: None)
+            with patch.object(updater, "read_json", side_effect=lambda name: state.get(name, {})), \
+                    patch.object(updater, "enabled_feeds_healthy", return_value=True), \
+                    patch.object(updater, "heartbeat_freshness_seconds", return_value=1800), \
+                    patch.object(updater.time, "time", return_value=1000):
+                self.assertTrue(updater.candidate_is_healthy(process, "test", candidate))
+                with patch.object(updater, "heartbeat_freshness_seconds", return_value=90):
+                    self.assertFalse(updater.candidate_is_healthy(process, "test", candidate))
 
     @unittest.skipUnless(os.name == "posix", "Bootstrap file promotion uses Linux path and permission semantics")
     def test_promotion_persists_restart_confirmation_before_claiming_success(self):

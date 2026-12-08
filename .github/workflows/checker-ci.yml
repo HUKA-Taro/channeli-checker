@@ -85,10 +85,39 @@ jobs:
       - name: Run Checker tests on Windows
         run: python -m unittest discover -s tests -v
 
-  firestore-emulator:
-    name: firestore-and-release-qualification
+  release-qualification:
+    name: release-${{ matrix.scenario }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      max-parallel: 8
+      matrix:
+        include:
+          - scenario: firestore-contracts
+            artifact: checker-firestore-contracts
+            needs_baseline: false
+          - scenario: sidecar-rollback
+            artifact: checker-sidecar-rollback
+            needs_baseline: true
+          - scenario: worker-features
+            artifact: checker-worker-features
+            needs_baseline: true
+          - scenario: candidate-failures
+            artifact: checker-candidate-failures
+            needs_baseline: true
+          - scenario: bootstrap-failures
+            artifact: checker-bootstrap-failures
+            needs_baseline: true
+          - scenario: bootstrap-promotion
+            artifact: checker-bootstrap-promotion
+            needs_baseline: true
+          - scenario: bootstrap-backup-rotation
+            artifact: checker-bootstrap-backup-rotation
+            needs_baseline: true
+          - scenario: bootstrap-supervisor-recovery
+            artifact: checker-bootstrap-supervisor-recovery
+            needs_baseline: true
     env:
       FIRESTORE_EMULATOR_HOST: 127.0.0.1:8080
       GCLOUD_PROJECT: demo-checker-ci
@@ -110,6 +139,13 @@ jobs:
         with:
           distribution: temurin
           java-version: '21'
+      - name: Cache Firebase emulator and npm packages
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/firebase/emulators
+            ~/.npm
+          key: ${{ runner.os }}-checker-firebase-tools-15.38.1-emulator-1.22.0
       - name: Install Checker dependencies and Firebase Emulator CLI
         run: |
           python -m pip install -r requirements.txt
@@ -117,35 +153,36 @@ jobs:
       - name: Create disposable emulator configuration and credential
         run: python tools/prepare_emulator.py "$GITHUB_WORKSPACE/.qualification/emulator"
       - name: Fetch the published release used as the upgrade baseline
+        if: ${{ matrix.needs_baseline }}
         env:
           BASELINE: ${{ inputs.baseline || 'latest' }}
           GITHUB_TOKEN: ${{ github.token }}
         run: python tools/release_baseline.py "$BASELINE" --output "$GITHUB_ENV"
-      - name: Qualify Firestore contracts and real installation, upgrade, and recovery
+      - name: Qualify ${{ matrix.scenario }}
         run: >-
           firebase emulators:exec --project "$GCLOUD_PROJECT" --only firestore
           --config "$GITHUB_WORKSPACE/.qualification/emulator/firebase.json"
-          "python tools/qualify_release.py"
-      - name: Upload lifecycle logs, requests, and update outcomes
+          "python tools/qualify_release.py ${{ matrix.scenario }}"
+      - name: Upload ${{ matrix.scenario }} artifacts
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: checker-release-qualification
+          name: ${{ matrix.artifact }}
           path: .qualification/artifacts
           if-no-files-found: warn
 
   checks-passed:
     name: checks-passed
     if: always()
-    needs: [linux, windows, firestore-emulator]
+    needs: [linux, windows, release-qualification]
     runs-on: ubuntu-latest
     steps:
-      - name: Require every platform job to pass
+      - name: Require all platform and qualification jobs to pass
         env:
           LINUX_RESULT: ${{ needs.linux.result }}
           WINDOWS_RESULT: ${{ needs.windows.result }}
-          FIRESTORE_RESULT: ${{ needs.firestore-emulator.result }}
+          QUALIFICATION_RESULT: ${{ needs.release-qualification.result }}
         run: |
           test "$LINUX_RESULT" = "success"
           test "$WINDOWS_RESULT" = "success"
-          test "$FIRESTORE_RESULT" = "success"
+          test "$QUALIFICATION_RESULT" = "success"

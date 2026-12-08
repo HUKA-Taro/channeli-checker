@@ -1,6 +1,6 @@
 """Firestore integration checks, run only by the dedicated emulator CI job."""
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import os
 from pathlib import Path
 import tempfile
@@ -16,6 +16,7 @@ from google.oauth2 import service_account
 import checker_status
 import runtime_control
 import remote_commands
+import runtime_supervisor
 
 
 PROJECT = "demo-checker-ci"
@@ -39,6 +40,48 @@ class FirestoreEmulatorIntegrationTests(unittest.TestCase):
         self.assertFalse(result["chunks_available"])
         self.assertIn("downloaded_at", result)
         self.assertEqual(ref.collection("chunks").document("0000").get().to_dict()["data"], "")
+
+    def test_expiry_cleanup_cannot_clear_chunks_reused_by_a_newer_export(self):
+        ref = checker_status.mailbox_ref(self.client, "logs")
+        chunk = ref.collection("chunks").document("0000")
+        ref.set({
+            "request_id": "old-export", "state": "complete", "chunks_available": True,
+            "completed_at": datetime.now(timezone.utc) - timedelta(days=2),
+            "result": {"chunks": 1},
+        })
+        chunk.set({"data": "old-export-data"})
+        client = self.client
+        real_batch = client.batch
+
+        class DelayedBatch:
+            def __init__(self):
+                self.inner = real_batch()
+
+            def update(self, *args, **kwargs):
+                self.inner.update(*args, **kwargs)
+
+            def commit(self, **kwargs):
+                ref.set({
+                    "request_id": "new-export", "state": "complete",
+                    "chunks_available": True, "completed_at": SERVER_TIMESTAMP,
+                    "result": {"chunks": 1},
+                })
+                chunk.set({"data": "new-export-data"})
+                return self.inner.commit(**kwargs)
+
+        class ClientProxy:
+            def batch(self):
+                return DelayedBatch()
+
+            def write_option(self, **kwargs):
+                return client.write_option(**kwargs)
+
+        with patch.object(checker_status, "mailbox_ref", return_value=ref):
+            runtime_control.cleanup_exports(ClientProxy())
+        saved = ref.get().to_dict()
+        self.assertEqual(saved["request_id"], "new-export")
+        self.assertTrue(saved["chunks_available"])
+        self.assertEqual(chunk.get().to_dict()["data"], "new-export-data")
 
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
@@ -114,15 +157,17 @@ class FirestoreEmulatorIntegrationTests(unittest.TestCase):
                         **extra,
                     })
 
-                with patch.object(runtime_control, "_next_cleanup", 0), patch.object(
-                    runtime_control, "audit_event",
-                ):
+                with patch.object(runtime_control, "audit_event"):
                     runtime_control.process_commands(self.client)
 
                 settings_doc = settings_ref.get().to_dict()
                 self.assertEqual(settings_doc["state"], "complete")
                 saved_settings = runtime_control.read_json("settings.json")
-                self.assertEqual(saved_settings["interval"], 15)
+                # The sidecar retains the true default; the shared file mirrors
+                # the slowest feed so older runtimes do not poll too frequently.
+                self.assertEqual(runtime_control.settings()["interval"], 15)
+                self.assertEqual(saved_settings["interval"], 1800)
+                self.assertTrue(saved_settings["feed_intervals_sidecar"])
                 self.assertFalse(saved_settings["feeds"]["notices"])
                 self.assertTrue(saved_settings["feeds"]["placement_company"])
                 self.assertEqual(saved_settings["feed_intervals"], {
@@ -135,9 +180,7 @@ class FirestoreEmulatorIntegrationTests(unittest.TestCase):
                     "state": "pending", "action": "settings",
                     "feed_intervals": {"placement_company": None},
                 })
-                with patch.object(runtime_control, "_next_cleanup", 0), patch.object(
-                    runtime_control, "audit_event",
-                ):
+                with patch.object(runtime_control, "audit_event"):
                     runtime_control.process_commands(self.client)
                 self.assertEqual(runtime_control.read_json("settings.json")["feed_intervals"], {
                     "internship_company": 1800,
@@ -147,9 +190,7 @@ class FirestoreEmulatorIntegrationTests(unittest.TestCase):
                     "request_id": "settings-reset-ci", "requested_at": SERVER_TIMESTAMP,
                     "state": "pending", "action": "settings", "reset": True,
                 })
-                with patch.object(runtime_control, "_next_cleanup", 0), patch.object(
-                    runtime_control, "audit_event",
-                ):
+                with patch.object(runtime_control, "audit_event"):
                     runtime_control.process_commands(self.client)
                 reset_settings = runtime_control.read_json("settings.json")
                 self.assertEqual(reset_settings["interval"], 5)
@@ -162,6 +203,68 @@ class FirestoreEmulatorIntegrationTests(unittest.TestCase):
                 self.assertEqual(stats_doc["result"]["statistics"]["notices"]["poll_successes"], 7)
                 self.assertEqual(stats_doc["result"]["settings"]["interval"], 15)
                 self.assertEqual(worker_ref.get().to_dict()["state"], "complete")
+
+    def test_settings_mailbox_applies_per_feed_intervals_with_sidecar(self):
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.object(runtime_control, "RUNTIME", Path(directory)), \
+                patch.dict(os.environ, {"CHECKER_MANAGED": "1"}):
+            ref = checker_status.mailbox_ref(self.client, "settings")
+            ref.set({
+                "request_id": f"feed-settings-{uuid4().hex}",
+                "requested_at": SERVER_TIMESTAMP,
+                "state": "pending", "action": "settings",
+                "feed_intervals": {"placement_company": 120},
+            })
+            with patch.object(runtime_control, "audit_event"):
+                runtime_control.process_commands(self.client)
+            result = ref.get().to_dict()
+            self.assertEqual(result["state"], "complete")
+            self.assertEqual(result["result"]["feed_intervals"], {"placement_company": 120})
+            self.assertEqual(
+                runtime_control.read_json("settings.json")["feed_intervals"],
+                {"placement_company": 120},
+            )
+
+    def test_power_cadence_and_timed_module_controls_use_native_firestore_timestamps(self):
+        power_ref = checker_status.mailbox_ref(self.client, "power")
+        power_ref.delete()
+        try:
+            with tempfile.TemporaryDirectory() as directory, \
+                    patch.object(runtime_control, "RUNTIME", Path(directory)), \
+                    patch("checker_status.mailbox", return_value=(self.client, object())), \
+                    patch("checker_status.mailbox_ref", return_value=power_ref), \
+                    patch("sys.stdout"):
+                remote_commands.execute_control(self.client, {
+                    "kind": "power", "action": "off", "duration_seconds": 604800,
+                })
+                controller = runtime_supervisor.PowerController("unused-key")
+                result = controller.poll(force=True)
+                self.assertEqual(result["transition"], "paused")
+                paused = power_ref.get().to_dict()
+                self.assertEqual(paused["desired_state"], "paused")
+                self.assertEqual(paused["applied_state"], "paused")
+                self.assertIsInstance(paused["resume_at"], datetime)
+                self.assertIsNone(paused["power_resume_after_seconds"])
+
+                remote_commands.execute_control(self.client, {
+                    "kind": "module", "name": "heartbeat", "action": "off",
+                    "duration_seconds": 432000,
+                })
+                controller.poll(force=True)
+                paused = power_ref.get().to_dict()
+                self.assertFalse(paused["modules"]["heartbeat"])
+                self.assertIsInstance(paused["module_resume_at"]["heartbeat"], datetime)
+                self.assertEqual(paused["module_resume_after_seconds"], {})
+
+                remote_commands.execute_control(self.client, {
+                    "kind": "cadence", "name": "mailboxes", "action": "set", "seconds": 3600,
+                })
+                controller.poll(force=True)
+                paused = power_ref.get().to_dict()
+                self.assertEqual(paused["cadences"]["mailboxes"], 3600)
+                self.assertEqual(paused["applied_request_id"], paused["request_id"])
+        finally:
+            power_ref.delete()
 
     def test_mobile_firestore_rules_allow_exact_reads_but_deny_admin_paths(self):
         device_hash = "c" * 64

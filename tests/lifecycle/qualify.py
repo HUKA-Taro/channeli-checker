@@ -289,7 +289,15 @@ class ReleaseQualification(unittest.TestCase):
                 and 0 <= time.time() - heartbeat.get("at", 0) < 60)
 
     def assert_persistence(self):
-        self.assertEqual(self.read("settings.json"), self.persisted_settings)
+        saved_settings = self.read("settings.json")
+        expected_settings = dict(self.persisted_settings)
+        # v1.2 adds a compatibility marker to the shared settings mirror. It
+        # must not affect whether the user-facing polling settings persisted.
+        saved_marker = saved_settings.pop("feed_intervals_sidecar", None)
+        expected_settings.pop("feed_intervals_sidecar", None)
+        if saved_marker is not None:
+            self.assertIs(saved_marker, True)
+        self.assertEqual(saved_settings, expected_settings)
         snapshot = self.read("poll-state.json")
         self.assertEqual(snapshot.get("qualification_marker"), self.snapshot_marker,
                          "The original snapshot was lost or silently re-baselined")
@@ -350,7 +358,55 @@ class ReleaseQualification(unittest.TestCase):
             self.read("update-status.json").get("at") != previous_at
         ), timeout=180)
 
-    def test_upgrade_features_recovery_and_installed_restart(self):
+    def test_feed_interval_sidecar_survives_runtime_rollback_and_retry(self):
+        expected = {
+            "notices": 60,
+            "placement_company": 30,
+            "internship_company": 15,
+        }
+        (self.state / "settings.json").write_text(json.dumps({
+            "interval": max(expected.values()),
+            "feeds": {feed: True for feed in FEEDS},
+            "feed_intervals": expected,
+            "feed_intervals_sidecar": True,
+        }))
+        sidecar_path = self.state / "feed-intervals.json"
+        sidecar_path.write_text(json.dumps({
+            "schema_version": 1, "default_interval": 5,
+            "feed_intervals": expected,
+        }))
+
+        def missing_import(path):
+            with (path / "poller.py").open("a") as stream:
+                stream.write("\nimport checker_rollback_test_missing_import\n")
+
+        failed_tag = self.candidate(mutate=missing_import)
+        self.update()
+        failed_path = str(self.state / "releases" / git(self.origin, "rev-parse", failed_tag))
+        self.wait("failed candidate rolls back to the published baseline", lambda: (
+            self.read("rejected-release.json").get("path") == failed_path
+            and self.read("update-status.json").get("state") in {"rolled_back", "failed"}
+            and self.read("runtime.json").get("runtime_version") == self.baseline
+            and self.healthy()
+        ), timeout=900)
+        self.assertEqual(json.loads(sidecar_path.read_text())["feed_intervals"], expected)
+        self.assertEqual(self.read("settings.json")["interval"], max(expected.values()))
+        self.assertEqual(self.read("rejected-release.json").get("path"), failed_path)
+
+        # A v1.1.11 settings/defaults write cannot delete v1.2-only overrides.
+        self.command("settings", "settings", interval=5,
+                     feeds={feed: True for feed in FEEDS})
+        self.assertNotIn("feed_intervals_sidecar", self.read("settings.json"))
+        self.assertEqual(json.loads(sidecar_path.read_text())["feed_intervals"], expected)
+
+        retry_tag = self.candidate()
+        self.update()
+        self.wait("re-upgraded runtime reloads the preserved sidecar", lambda: (
+            self.read("runtime.json").get("runtime_version") == retry_tag and self.healthy()
+            and self.read("settings.json").get("feed_intervals") == expected
+        ), timeout=900)
+
+    def test_worker_features(self):
         self.assertEqual(self.services.pushes, [], "Startup must baseline without alerts")
         runtime_tag = self.candidate()
         self.update()
@@ -408,6 +464,13 @@ class ReleaseQualification(unittest.TestCase):
                 self.assertTrue(archive.namelist())
                 self.assertTrue(all(name.endswith(".log") for name in archive.namelist()))
 
+    def test_candidate_failures_and_runtime_rollback(self):
+        runtime_tag = self.candidate()
+        self.update()
+        self.wait("valid runtime candidate polls", lambda: (
+            self.read("runtime.json").get("runtime_version") == runtime_tag and self.healthy()
+        ), timeout=720)
+
         # Fail before selection: real staging must leave the healthy runtime running.
         for label, mutate in (
             ("syntax error", lambda p: (p / "poller.py").write_text("invalid syntax !!!\n")),
@@ -437,6 +500,13 @@ class ReleaseQualification(unittest.TestCase):
         ), timeout=900)
         self.assertIn("Rolled back", (self.state / "bootstrap.log").read_text())
 
+    def test_bootstrap_failures_and_recovery(self):
+        runtime_tag = self.candidate()
+        self.update()
+        self.wait("valid runtime candidate polls", lambda: (
+            self.read("runtime.json").get("runtime_version") == runtime_tag and self.healthy()
+        ), timeout=720)
+
         # A bootstrap import failure must also restore the active runtime automatically.
         def broken_bootstrap(path):
             target = path / "run_homelab.py"
@@ -464,6 +534,16 @@ class ReleaseQualification(unittest.TestCase):
             self.read("rejected-release.json").get("path") == crash_path
             and self.read("runtime.json").get("runtime_version") == runtime_tag and self.healthy()
         ), timeout=240)
+
+    def test_bootstrap_promotion_and_installed_restart(self):
+        self.assertEqual(self.services.pushes, [], "Startup must baseline without alerts")
+        runtime_tag = self.candidate()
+        self.update()
+        self.wait("runtime-only candidate polls", lambda: (
+            self.read("runtime.json").get("runtime_version") == runtime_tag and self.healthy()
+        ), timeout=720)
+        self.assertEqual(len(self.services.pushes), 0, "Upgrade must preserve the baseline")
+        self.assert_persistence()
 
         # Finally perform a healthy bootstrap replacement, then emulate the service
         # manager restarting exactly the installed entry point after clean exit.
@@ -493,27 +573,50 @@ class ReleaseQualification(unittest.TestCase):
         self.assertEqual(meta["runtime_version"], bootstrap_tag)
         self.assertEqual(meta["bootstrap_version"], bootstrap_tag)
         self.assert_persistence()
-        # Repeat the complete replacement: the sole backup must be overwritten,
-        # and a later upgrade must also survive the original fixed launch path.
-        old_launcher = (self.installed / "run_homelab.py").read_bytes()
-        bootstrap_tag = self.candidate(bootstrap=True)
+        self.assertEqual(self.services.errors, [], "Checker made an unexpected external request")
+
+    def test_bootstrap_backup_rotation(self):
+        first = self.candidate(bootstrap=True)
+        self.update()
+        self.wait("first bootstrap handoff commits", lambda: (
+            self.read("update-status.json").get("state") == "awaiting_restart_confirmation"
+        ), timeout=900)
+        self.assertEqual(self.process.wait(timeout=150), 0)
+        self.stop()
+        first_launcher = (self.installed / "run_homelab.py").read_bytes()
+        self.assertNotEqual(first_launcher, (self.state / "bootstrap-backup.py").read_bytes())
+        self.start()
+        self.wait("first installed bootstrap confirms", lambda: (
+            self.read("update-status.json").get("state") == "complete"
+            and self.read("update-status.json").get("version") == first and self.healthy()
+        ), timeout=900)
+
+        second = self.candidate(bootstrap=True)
         self.update()
         self.wait("second bootstrap handoff commits", lambda: (
             self.read("update-status.json").get("state") == "awaiting_restart_confirmation"
         ), timeout=900)
-        self.assert_persistence()
         self.assertEqual(self.process.wait(timeout=150), 0)
         self.stop()
-        self.assertEqual((self.state / "bootstrap-backup.py").read_bytes(), old_launcher)
+        self.assertEqual((self.state / "bootstrap-backup.py").read_bytes(), first_launcher)
         self.assertEqual(len(list(self.state.glob("bootstrap-backup*"))), 1)
+        self.assertNotEqual((self.installed / "run_homelab.py").read_bytes(), first_launcher)
+
+    def test_bootstrap_supervisor_recovery_and_runtime_upgrade(self):
+        bootstrap_tag = self.candidate(bootstrap=True)
+        self.update()
+        self.wait("bootstrap handoff commits", lambda: (
+            self.read("update-status.json").get("state") == "awaiting_restart_confirmation"
+        ), timeout=900)
+        self.assertEqual(self.process.wait(timeout=150), 0)
+        self.stop()
         self.start()
-        self.wait("second installed restart completes", lambda: (
+        self.wait("installed bootstrap confirms", lambda: (
             self.read("update-status.json").get("state") == "complete"
             and self.read("update-status.json").get("version") == bootstrap_tag and self.healthy()
         ), timeout=900)
-        self.assert_persistence()
         # This must run after installing the proposed bootstrap: the initial
-        # runtime-only scenario deliberately uses the published launcher's code.
+        # runtime-only scenarios deliberately use the published launcher's code.
         old_supervisor = self.read("supervisor-ready.json")["pid"]
         old_worker = self.read("worker-health.json")["pid"]
         os.kill(old_supervisor, signal.SIGKILL)
@@ -530,13 +633,18 @@ class ReleaseQualification(unittest.TestCase):
         ), timeout=900)
         self.assertEqual(self.read("runtime.json")["bootstrap_version"], bootstrap_tag)
         self.assert_persistence()
-        self.assertEqual(len(self.services.pushes), 3)
+        self.assertEqual(self.services.pushes, [])
         self.assertEqual(self.services.errors, [], "Checker made an unexpected external request")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.parse_args()
+    parser.add_argument("--scenario", default="all", choices=(
+        "all", "sidecar", "worker-features", "candidate-failures",
+        "bootstrap-failures", "bootstrap-promotion", "bootstrap-backup-rotation",
+        "bootstrap-supervisor-recovery", "upgrade-recovery",
+    ))
+    args = parser.parse_args()
     if sys.platform != "linux":
         parser.error("Full lifecycle qualification requires Linux (or the supplied Docker image)")
     host = os.environ.get("FIRESTORE_EMULATOR_HOST", "")
@@ -547,7 +655,19 @@ def main():
     key = json.loads(Path(os.environ["FIREBASE_TEST_KEY"]).read_text())
     if key.get("project_id") != "demo-checker-ci":
         parser.error("Only the disposable demo-checker-ci credential is accepted")
-    suite = unittest.defaultTestLoader.loadTestsFromTestCase(ReleaseQualification)
+    methods = {
+        "sidecar": "test_feed_interval_sidecar_survives_runtime_rollback_and_retry",
+        "worker-features": "test_worker_features",
+        "candidate-failures": "test_candidate_failures_and_runtime_rollback",
+        "bootstrap-failures": "test_bootstrap_failures_and_recovery",
+        "bootstrap-promotion": "test_bootstrap_promotion_and_installed_restart",
+        "bootstrap-backup-rotation": "test_bootstrap_backup_rotation",
+        "bootstrap-supervisor-recovery": "test_bootstrap_supervisor_recovery_and_runtime_upgrade",
+        "upgrade-recovery": "test_bootstrap_promotion_and_installed_restart",
+    }
+    suite = (unittest.defaultTestLoader.loadTestsFromTestCase(ReleaseQualification)
+             if args.scenario == "all" else
+             unittest.TestSuite([ReleaseQualification(methods[args.scenario])]))
     return 0 if unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful() else 1
 
 
