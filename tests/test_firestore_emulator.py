@@ -163,7 +163,11 @@ class FirestoreEmulatorIntegrationTests(unittest.TestCase):
                 settings_doc = settings_ref.get().to_dict()
                 self.assertEqual(settings_doc["state"], "complete")
                 saved_settings = runtime_control.read_json("settings.json")
-                self.assertEqual(saved_settings["interval"], 15)
+                # The sidecar retains the true default; the shared file mirrors
+                # the slowest feed so older runtimes do not poll too frequently.
+                self.assertEqual(runtime_control.settings()["interval"], 15)
+                self.assertEqual(saved_settings["interval"], 1800)
+                self.assertTrue(saved_settings["feed_intervals_sidecar"])
                 self.assertFalse(saved_settings["feeds"]["notices"])
                 self.assertTrue(saved_settings["feeds"]["placement_company"])
                 self.assertEqual(saved_settings["feed_intervals"], {
