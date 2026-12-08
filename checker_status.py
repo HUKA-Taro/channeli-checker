@@ -129,9 +129,9 @@ def remote_mailbox_policy(client):
     paused = desired == "paused" and not resume_expired or applied == "paused"
     enabled = config["modules"]["mailboxes"] and not paused and not pending_control
     return enabled, config["cadences"]["mailboxes"], (
-        "The Home Lab is paused; use `power on` first." if paused
-        else "A power, module, or cadence change is being applied; check `power status` and retry." if pending_control
-        else "Admin mailboxes are disabled; use `module mailboxes on` first." if not enabled
+        "The Home Lab is paused; use `--power on` first." if paused
+        else "A power, module, or cadence change is being applied; check `--power status` and retry." if pending_control
+        else "Admin mailboxes are disabled; use `--module mailboxes on` first." if not enabled
         else None
     )
 
@@ -213,6 +213,9 @@ def publish_heartbeat(client, host_id, feed_state, *, force_offline=False, retir
             name: any(entry["feeds"].get(name) for entry in hosts.values())
             for name in FEED_NAMES
         }
+        public_expiry = max(
+            (entry["expires_at"] for entry in hosts.values()), default=current,
+        )
         batch = client.batch()
         if previous.exists:
             batch.update(
@@ -221,7 +224,11 @@ def publish_heartbeat(client, host_id, feed_state, *, force_offline=False, retir
             )
         else:
             batch.create(roster, {"hosts": hosts})
-        batch.set(public, {"updated_at": SERVER_TIMESTAMP, **combined})
+        batch.set(public, {
+            "updated_at": SERVER_TIMESTAMP,
+            "expires_at": public_expiry,
+            **combined,
+        })
         try:
             batch.commit(**RPC_OPTIONS)
             return True
@@ -310,8 +317,9 @@ def respond(key_path, database, snapshot, stop, homelab=None):
         mailboxes_on = services["modules"]["mailboxes"]
         mailbox_interval = services["cadences"]["mailboxes"]
         if heartbeat_interval != last_heartbeat_interval:
-            next_heartbeat = (now if last_heartbeat is None
-                              else last_heartbeat + heartbeat_interval)
+            # Publish promptly so the public expiry reflects a changed cadence
+            # before the previous host lease runs out.
+            next_heartbeat = now
             last_heartbeat_interval = heartbeat_interval
         if mailbox_interval != last_mailbox_interval:
             next_mailbox = (now if last_mailbox is None
@@ -574,8 +582,8 @@ def parse_interval_command(values):
     remaining = values[start:]
     if len(remaining) % 2:
         raise ValueError(
-            "Use interval [default-seconds] [feed seconds|default ...]; "
-            "examples: interval 5, interval placement 60"
+            "Use --interval [default-seconds] [feed seconds|default ...]; "
+            "examples: --interval 5, --interval placement 60"
         )
     feed_intervals = {}
     for index in range(0, len(remaining), 2):
@@ -596,7 +604,7 @@ def parse_interval_command(values):
             raise ValueError("Feed interval must be from 1 to 1800 seconds")
         feed_intervals[name] = value
     if interval is None and not feed_intervals:
-        raise ValueError("Use interval [default-seconds] [feed seconds|default ...]")
+        raise ValueError("Use --interval [default-seconds] [feed seconds|default ...]")
     return {"mode": "set", "interval": interval, "feed_intervals": feed_intervals}
 
 
@@ -629,17 +637,17 @@ def parse_control_command(command, values, duration_seconds=None):
     if command == "power":
         if values == ["status"]:
             if duration_seconds is not None:
-                raise ValueError("power status does not accept a duration")
+                raise ValueError("--power status does not accept a duration")
             return {"kind": "power", "action": "status"}
         if values == ["on"]:
             if duration_seconds is not None:
-                raise ValueError("power on does not accept a duration")
+                raise ValueError("--power on does not accept a duration")
             return {"kind": "power", "action": "on"}
         if values == ["off"]:
             if duration_seconds is not None and not 15 <= duration_seconds <= MAX_TIMED_CONTROL_SECONDS:
                 raise ValueError("Timed pauses must be from 15 seconds to 30 days")
             return {"kind": "power", "action": "off", "duration_seconds": duration_seconds}
-        raise ValueError("Use power status, power on, or power off [--for seconds]")
+        raise ValueError("Use --power status, --power on, or --power off [--for seconds]")
 
     if command == "cadence":
         if duration_seconds is not None:
@@ -647,7 +655,7 @@ def parse_control_command(command, values, duration_seconds=None):
         if not values:
             return {"kind": "cadence", "action": "list"}
         if len(values) != 2:
-            raise ValueError("Use cadence <name> <seconds>")
+            raise ValueError("Use --cadence <name> <seconds>")
         aliases = {
             "power-mailbox": "power_mailbox", "power_mailbox": "power_mailbox",
             "mailboxes": "mailboxes", "admin-mailboxes": "mailboxes",
@@ -658,7 +666,7 @@ def parse_control_command(command, values, duration_seconds=None):
         }
         name = aliases.get(values[0].casefold())
         if not name:
-            raise ValueError("Unknown cadence; use power-mailbox, mailboxes, heartbeat, app-versions, or checker-updates")
+            raise ValueError("Unknown cadence; use --cadence with power-mailbox, mailboxes, heartbeat, app-versions, or checker-updates")
         try:
             seconds = int(values[1])
         except ValueError as error:
@@ -675,7 +683,7 @@ def parse_control_command(command, values, duration_seconds=None):
                 raise ValueError("Module list does not accept a duration")
             return {"kind": "module", "action": "list"}
         if len(values) != 2:
-            raise ValueError("Use module <name> on|off [--for seconds]")
+            raise ValueError("Use --module <name> on|off [--for seconds]")
         aliases = {
             "mailboxes": "mailboxes", "admin-mailboxes": "mailboxes",
             "admin_mailboxes": "mailboxes", "heartbeat": "heartbeat",
@@ -686,7 +694,7 @@ def parse_control_command(command, values, duration_seconds=None):
         name = aliases.get(values[0].casefold())
         action = values[1].casefold()
         if not name or action not in {"on", "off"}:
-            raise ValueError("Use module <mailboxes|heartbeat|app-versions|checker-updates> on|off")
+            raise ValueError("Use --module <mailboxes|heartbeat|app-versions|checker-updates> on|off")
         if duration_seconds is not None:
             if action != "off":
                 raise ValueError("A duration can only be used when turning a module off")
@@ -702,14 +710,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--key", required=True, type=Path)
     parser.add_argument("--database", default="checker-status")
-    parser.add_argument(
-        "command", nargs="?", choices=("interval", "power", "cadence", "module"),
-        help="Read or change polling intervals and runtime controls.",
-    )
-    parser.add_argument(
-        "command_values", nargs="*", metavar="VALUE",
-        help="For interval: no value lists settings; one sets the default; feed plus value sets one feed.",
-    )
     action = parser.add_mutually_exclusive_group()
     action.add_argument("--version", action="store_true", help="Ask which checker release the homelab is running.")
     action.add_argument("--update", action="store_true", help="Ask the homelab to check GitHub for an update now.")
@@ -717,38 +717,49 @@ def main():
     action.add_argument("--defaults", action="store_true", help="Restore five-second polling with all feeds enabled.")
     action.add_argument("--stats", action="store_true", help="Retrieve statistics, settings and update progress.")
     action.add_argument("--logs", choices=("recent", "all"), help="Download recent or seven-day logs.")
+    action.add_argument("--power", nargs="?", const="status", choices=("status", "on", "off"),
+                        help="Ask the Home Lab for power status, or queue --power on/off.")
+    action.add_argument("--module", nargs="*", metavar="VALUE",
+                        help="Ask the Home Lab for module status, or use NAME on|off.")
+    action.add_argument("--cadence", nargs="*", metavar="VALUE",
+                        help="Ask the Home Lab for cadence status, or use NAME SECONDS.")
+    action.add_argument("--interval", nargs="*", metavar="VALUE",
+                        help="Read intervals, or set a default and/or FEED SECONDS pairs.")
     parser.add_argument("--feed", action="append", help="Persist a feed switch, e.g. notices=off.")
-    parser.add_argument("--interval", dest="legacy_interval", type=int, help=argparse.SUPPRESS)
     parser.add_argument("--for", dest="duration_seconds", type=int,
                         help="Apply an off state for this many seconds (15 to 2,592,000).")
     parser.add_argument("--output", help="Destination ZIP for downloaded logs.")
     args = parser.parse_args()
     args.interval_command = None
     args.control_command = None
-    if args.legacy_interval is not None:
-        if args.command is not None:
-            parser.error("Use either interval VALUE or the legacy --interval VALUE form, not both")
-        args.command = "interval"
-        args.command_values = [str(args.legacy_interval)]
-    if args.command == "interval":
+    control_flags = sum(value is not None for value in (args.power, args.module, args.cadence))
+    if control_flags > 1:
+        parser.error("Use only one of --power, --module or --cadence at a time")
+    if args.power is not None:
+        try:
+            args.control_command = parse_control_command("power", [args.power], args.duration_seconds)
+        except ValueError as error:
+            parser.error(str(error))
+    elif args.module is not None:
+        try:
+            args.control_command = parse_control_command("module", args.module, args.duration_seconds)
+        except ValueError as error:
+            parser.error(str(error))
+    elif args.cadence is not None:
+        try:
+            args.control_command = parse_control_command("cadence", args.cadence, args.duration_seconds)
+        except ValueError as error:
+            parser.error(str(error))
+    elif args.interval is not None:
         if args.duration_seconds is not None:
             parser.error("--for is only valid for power or module off commands")
         try:
-            args.interval_command = parse_interval_command(args.command_values)
+            args.interval_command = parse_interval_command(args.interval)
         except ValueError as error:
             parser.error(str(error))
         if (args.version or args.update or args.restart_worker or args.defaults or args.stats or args.logs
                 or (args.feed and args.interval_command["mode"] == "show")):
-            parser.error("Use the interval command by itself when reading settings")
-    elif args.command in {"power", "cadence", "module"}:
-        if args.version or args.update or args.restart_worker or args.defaults or args.stats or args.logs or args.feed:
-            parser.error("Power, cadence and module commands must be used on their own")
-        try:
-            args.control_command = parse_control_command(
-                args.command, args.command_values, args.duration_seconds,
-            )
-        except ValueError as error:
-            parser.error(str(error))
+            parser.error("Use --interval by itself when reading settings")
     elif args.duration_seconds is not None:
         parser.error("--for is only valid for power or module off commands")
     if args.feed and (args.version or args.update or args.stats or args.logs or args.restart_worker or args.defaults):
@@ -824,7 +835,10 @@ def main():
                 if args.update:
                     print(f"Homelab runtime {reply.get('version') or 'untagged'}: "
                           f"{reply.get('result') or 'update check queued'}.")
-                for name, info in reply.get("feeds", {}).items():
+                feeds = reply.get("feeds")
+                if not isinstance(feeds, dict):
+                    feeds = {}
+                for name, info in feeds.items():
                     print(f"{name}: {'checking' if info.get('enabled', True) else 'manually paused'}")
                     print(f"  Last successful poll: {format_ist(info['last_success'])}")
                     print(f"  Consecutive failures: {info['consecutive_failures']}")

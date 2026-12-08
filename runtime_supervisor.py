@@ -18,7 +18,7 @@ from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 from runtime_control import (
-    RUNTIME, audit_event, cleanup_exports, configure_logging, normalize_service_config,
+    IST, RUNTIME, audit_event, cleanup_exports, configure_logging, normalize_service_config,
     persistent_host_id, read_json, scheduler_interval, service_config, write_json,
     write_service_config,
 )
@@ -250,6 +250,13 @@ def _timestamp_seconds(value):
     return None
 
 
+def _audit_time(value):
+    seconds = _timestamp_seconds(value)
+    if seconds is None:
+        return None
+    return datetime.fromtimestamp(seconds, IST).isoformat(timespec="seconds") + " IST"
+
+
 class PowerController:
     """Supervisor-owned low-frequency controller that remains alive while paused."""
 
@@ -351,6 +358,43 @@ class PowerController:
                       if deadline is not None)
         self.next_poll = time.monotonic() + min(delays)
 
+    def _respond_to_status_request(self):
+        """Publish effective local supervisor state for a laptop status query."""
+        try:
+            from checker_status import RPC_OPTIONS
+            from google.cloud.firestore import SERVER_TIMESTAMP
+
+            snapshot = self.ref.get(**RPC_OPTIONS)
+            data = snapshot.to_dict() or {}
+            request_id = data.get("status_request_id")
+            if (not snapshot.exists or not request_id
+                    or data.get("status_response_request_id") == request_id):
+                return
+            config = service_config()
+            response = {
+                "desired_state": data.get("desired_state", "active"),
+                "applied_state": self.mode,
+                "resume_at": data.get("resume_at"),
+                "power_resume_after_seconds": data.get("power_resume_after_seconds"),
+                "modules": config["modules"],
+                "cadences": config["cadences"],
+                "module_resume_at": data.get("module_resume_at", {}),
+                "module_resume_after_seconds": data.get("module_resume_after_seconds", {}),
+                "request_id": data.get("request_id"),
+                "applied_request_id": data.get("applied_request_id"),
+            }
+            self.ref.update(
+                {
+                    "status_response_request_id": request_id,
+                    "status_responded_at": SERVER_TIMESTAMP,
+                    "status_response": response,
+                },
+                option=self.client.write_option(last_update_time=snapshot.update_time),
+                **RPC_OPTIONS,
+            )
+        except Exception as error:
+            logging.info("Power status response deferred (%s)", type(error).__name__)
+
     def poll(self, *, force=False):
         cadence = service_config()["cadences"]["power_mailbox"]
         if not force and time.monotonic() < self.next_poll:
@@ -402,6 +446,7 @@ class PowerController:
             # status and future edits do not keep carrying invalid timestamp data.
             updates["resume_at"] = None
         expired_pause = desired == "paused" and resume_at is not None and resume_at <= now_seconds
+        expired_power_resume_at = resume_at if expired_pause else None
         if expired_pause:
             desired, resume_at = "active", None
             updates.update(desired_state="active", resume_at=None,
@@ -415,6 +460,12 @@ class PowerController:
         modules = dict(modules) if isinstance(modules, dict) else {}
         module_resume_at = dict(module_resume_at) if isinstance(module_resume_at, dict) else {}
         module_resume_after = dict(module_resume_after) if isinstance(module_resume_after, dict) else {}
+        expired_module_timers = {
+            name: value for name, value in module_resume_at.items()
+            if name in modules and modules.get(name) is False
+            and (timer := _timestamp_seconds(value)) is not None
+            and timer <= now_seconds
+        }
         for name, seconds in module_resume_after.items():
             if (name in modules and modules[name] is False and type(seconds) is int
                     and 15 <= seconds <= 30 * 86400 and name not in module_resume_at):
@@ -513,11 +564,39 @@ class PowerController:
                        cleanup_on_resume=forced_resume)
         self._schedule_next_poll(config, now_seconds)
         if new_command:
-            audit_event("power_control_applied", request_id=request_id,
-                        kind=last_control.get("kind"), action=last_control.get("action"),
-                        target=last_control.get("target"), desired_state=desired)
+            event = {
+                "request_id": request_id,
+                "kind": last_control.get("kind"),
+                "action": last_control.get("action"),
+                "target": last_control.get("target"),
+                "desired_state": desired,
+            }
+            duration = last_control.get("duration_seconds")
+            if type(duration) is int:
+                event["duration_seconds"] = duration
+            cadence_seconds = last_control.get("seconds")
+            if type(cadence_seconds) is int:
+                event["cadence_seconds"] = cadence_seconds
+            target = last_control.get("target")
+            scheduled_resume = (resume_at if last_control.get("kind") == "power"
+                                else module_resume_at.get(target))
+            if scheduled_resume is not None:
+                event["scheduled_resume_at"] = _audit_time(scheduled_resume)
+            audit_event("power_control_applied", **event)
+        for name, timer in expired_module_timers.items():
+            audit_event(
+                "module_timer_expired", module=name, action="on",
+                scheduled_resume_at=_audit_time(timer), master_state=desired,
+            )
+        if expired_power_resume_at is not None:
+            audit_event(
+                "power_timer_expired",
+                scheduled_resume_at=_audit_time(expired_power_resume_at),
+                state=desired,
+            )
         if self.last_transition:
             audit_event("power_state_changed", state=desired, request_id=request_id)
+        self._respond_to_status_request()
         return {"transition": self.last_transition, "config_changed": config_changed,
                 "previous_mode": previous_mode}
 

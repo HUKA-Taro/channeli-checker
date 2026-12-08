@@ -102,9 +102,11 @@ class PowerControlTests(unittest.TestCase):
         self.ref.data = {
             "desired_state": "paused", "request_id": "pause-1",
             "applied_request_id": "previous", "power_resume_after_seconds": 604800,
+            "last_control": {"kind": "power", "action": "off", "duration_seconds": 604800},
         }
         controller = self.controller()
-        result = controller.poll(force=True)
+        with patch.object(runtime_supervisor, "audit_event") as audit:
+            result = controller.poll(force=True)
         self.assertEqual(result["transition"], "paused")
         self.assertEqual(controller.mode, "paused")
         self.assertEqual(self.ref.data["desired_state"], "paused")
@@ -112,6 +114,31 @@ class PowerControlTests(unittest.TestCase):
         self.assertEqual(self.ref.data["power_resume_after_seconds"], None)
         self.assertEqual(self.ref.data["applied_request_id"], "pause-1")
         self.assertFalse(controller.cleanup_pending)
+        audit.assert_any_call(
+            "power_control_applied", request_id="pause-1", kind="power",
+            action="off", target=None, desired_state="paused",
+            duration_seconds=604800,
+            scheduled_resume_at=runtime_supervisor._audit_time(applied_at + timedelta(days=7)),
+        )
+
+    def test_supervisor_answers_remote_power_status_with_effective_state(self):
+        self.ref.data = {
+            "desired_state": "paused",
+            "request_id": "pause-remote",
+            "applied_request_id": "old-request",
+            "status_request_id": "status-query-1",
+            "modules": {"mailboxes": True, "heartbeat": False},
+            "cadences": {"power_mailbox": 60, "heartbeat": 120},
+        }
+        controller = self.controller()
+        result = controller.poll(force=True)
+        self.assertEqual(result["transition"], "paused")
+        self.assertEqual(self.ref.data["status_response_request_id"], "status-query-1")
+        response = self.ref.data["status_response"]
+        self.assertEqual(response["desired_state"], "paused")
+        self.assertEqual(response["applied_state"], "paused")
+        self.assertFalse(response["modules"]["heartbeat"])
+        self.assertEqual(response["cadences"]["heartbeat"], 120)
 
     def test_master_pause_schedules_power_read_for_resume_deadline(self):
         started = datetime(2026, 12, 7, 10, 0, tzinfo=timezone.utc)
@@ -179,21 +206,74 @@ class PowerControlTests(unittest.TestCase):
         self.ref.data = {
             "desired_state": "active", "request_id": "heartbeat-1",
             "applied_request_id": "previous",
+            "last_control": {
+                "kind": "module", "action": "off", "target": "heartbeat",
+                "duration_seconds": 432000,
+            },
             "modules": {"heartbeat": False},
             "module_resume_after_seconds": {"heartbeat": 432000},
         }
         controller = self.controller()
-        controller.poll(force=True)
-        self.assertFalse(runtime_control.service_config()["modules"]["heartbeat"])
-        self.assertEqual(
-            self.ref.data["module_resume_at"]["heartbeat"],
-            applied_at + timedelta(days=5),
-        )
+        with patch.object(runtime_supervisor, "audit_event") as audit:
+            controller.poll(force=True)
+            self.assertFalse(runtime_control.service_config()["modules"]["heartbeat"])
+            self.assertEqual(
+                self.ref.data["module_resume_at"]["heartbeat"],
+                applied_at + timedelta(days=5),
+            )
 
-        self.ref.read_time = applied_at + timedelta(days=5, seconds=1)
-        controller.poll(force=True)
+            self.ref.read_time = applied_at + timedelta(days=5, seconds=1)
+            controller.poll(force=True)
         self.assertTrue(runtime_control.service_config()["modules"]["heartbeat"])
         self.assertNotIn("heartbeat", self.ref.data["module_resume_at"])
+        audit.assert_any_call(
+            "power_control_applied", request_id="heartbeat-1", kind="module",
+            action="off", target="heartbeat", desired_state="active",
+            duration_seconds=432000,
+            scheduled_resume_at=runtime_supervisor._audit_time(applied_at + timedelta(days=5)),
+        )
+        audit.assert_any_call(
+            "module_timer_expired", module="heartbeat", action="on",
+            scheduled_resume_at=runtime_supervisor._audit_time(applied_at + timedelta(days=5)),
+            master_state="active",
+        )
+
+    def test_power_control_audit_records_requested_cadence_value(self):
+        self.ref.data = {
+            "desired_state": "active", "request_id": "cadence-1",
+            "applied_request_id": "previous", "applied_state": "active",
+            "last_control": {
+                "kind": "cadence", "action": "set", "target": "heartbeat", "seconds": 60,
+            },
+            "cadences": {"heartbeat": 60},
+        }
+        controller = self.controller()
+        with patch.object(runtime_supervisor, "audit_event") as audit:
+            controller.poll(force=True)
+        audit.assert_any_call(
+            "power_control_applied", request_id="cadence-1", kind="cadence",
+            action="set", target="heartbeat", desired_state="active", cadence_seconds=60,
+        )
+
+    def test_timed_master_resume_is_audited_when_its_deadline_expires(self):
+        resume_at = datetime(2026, 12, 8, 10, 0, tzinfo=timezone.utc)
+        self.ref.read_time = resume_at + timedelta(seconds=1)
+        self.ref.data = {
+            "desired_state": "paused", "applied_state": "paused",
+            "request_id": "power-off-1", "applied_request_id": "power-off-1",
+            "resume_at": resume_at,
+            "last_control": {"kind": "power", "action": "off", "duration_seconds": 120},
+        }
+        controller = self.controller()
+        controller.mode = "paused"
+        controller._save_local()
+        with patch.object(runtime_supervisor, "audit_event") as audit:
+            result = controller.poll(force=True)
+        self.assertEqual(result["transition"], "resumed")
+        audit.assert_any_call(
+            "power_timer_expired",
+            scheduled_resume_at=runtime_supervisor._audit_time(resume_at), state="active",
+        )
 
     def test_supervisor_applies_newer_module_pause_before_old_local_timer_expires(self):
         now = datetime.now(timezone.utc)

@@ -94,14 +94,16 @@ The important Firestore paths are:
 
 | Path | Purpose |
 | --- | --- |
-| `checker_status/public` | Existing app-readable combined Checker availability and feed status. |
-| `checker_status/hosts` | Individual running Checker host records. |
+| `checker_status/public` | App-readable combined Checker availability, feed status, last publish time (`updated_at`), and current aggregate expiry (`expires_at`). |
+| `checker_status/hosts` | Individual running Checker host records and per-host expiry. |
 | `checker_status/homelab_control` | Managed Home Lab overview and named control mailboxes. |
 | `app_versions/noticeboardv2` | Minimum Noticeboard app version/build policy. |
 | `app_versions/placementv2` | Minimum Placement app version/build policy. |
 | `noticeboard_devices`, `placement_devices` | App device records; these are owned by the apps and their rules. |
 
 The Home Lab overview records high-level runtime and bootstrap versions, worker start time, and recent update information. It is not the live health signal; use `checker_status/public` and host records for current availability.
+
+`checker_status/public.expires_at` is the latest expiry among currently valid Home Lab hosts. Each host expires after at least 90 seconds or three heartbeat intervals, whichever is longer. Apps can use this shared deadline instead of assuming a fixed heartbeat interval; `updated_at` remains the time the aggregate status was last published.
 
 The Home Lab uses a Firebase Admin service-account identity. Admin SDK Firestore calls are authorized through Google Cloud IAM and bypass Firestore Security Rules. The mobile apps use Firestore rules. The `firestore.status.rules` file and `firebase.status.config` describe the Checker status database configuration; review the intended database and permissions before deploying rule changes. Do not put credentials in this repository. Remote administration uses a separate private laptop credential with access to the named mailboxes; never share or commit that key either.
 
@@ -125,7 +127,7 @@ On Linux or macOS, use the Python executable from your active virtual environmen
 The command-line tool is `checker_status.py`. Every command needs the private laptop Firebase key. `--database` is optional and defaults to `checker-status`:
 
 ```powershell
-& $python .\checker_status.py --key $key [--database checker-status] COMMAND
+& $python .\checker_status.py --key $key [--database checker-status] --ACTION [VALUES]
 ```
 
 The examples below use the PowerShell variables set above. On other shells, use the equivalent Python executable and quote paths as needed. Use `--help` to see the parser's current usage.
@@ -154,31 +156,31 @@ These are separate actions; run one at a time:
 
 `--logs` accepts only `recent` or `all`. `--output` selects the ZIP destination and is useful with a log request. The command's default output is `checker-logs.zip`. `--update` queues a release check; it neither forces an installation nor proves an update completed. Check `--version` or `--stats` afterward for progress and the result. A worker restart leaves the bootstrap and supervisor running.
 
-These actions are mutually exclusive. Do not combine `--version`, `--stats`, `--update`, `--restart-worker`, `--logs`, `--defaults`, or a positional `interval`, `power`, `module`, or `cadence` command in one invocation.
+These actions are mutually exclusive. Do not combine `--version`, `--stats`, `--update`, `--restart-worker`, `--logs`, `--defaults`, `--power`, `--module`, `--cadence`, or `--interval` with another action flag. `--feed` may be combined with an interval change.
 
 #### Read and change feed polling
 
-The `interval` subcommand reads or changes the shared polling default and per-feed overrides. Values are whole seconds from **1 to 1,800**. Omitting a feed override makes it follow the shared default.
+The `--interval` command reads or changes the shared polling default and per-feed overrides. Values are whole seconds from **1 to 1,800**. Omitting a feed override makes it follow the shared default.
 
 ```powershell
 # Read the shared default and all three effective intervals / switch states
-& $python .\checker_status.py --key $key interval
+& $python .\checker_status.py --key $key --interval
 
 # Set the shared default
-& $python .\checker_status.py --key $key interval 5
+& $python .\checker_status.py --key $key --interval 5
 
 # Set one or more feed overrides; unrelated feeds keep their current settings
-& $python .\checker_status.py --key $key interval notices 300
-& $python .\checker_status.py --key $key interval placement 60 internship 600
+& $python .\checker_status.py --key $key --interval notices 300
+& $python .\checker_status.py --key $key --interval placement 60 internship 600
 
 # Clear an override so that feed follows the shared default again
-& $python .\checker_status.py --key $key interval internship default
+& $python .\checker_status.py --key $key --interval internship default
 
 # Change the shared default and overrides in the same request
-& $python .\checker_status.py --key $key interval 10 notices 300 placement default
+& $python .\checker_status.py --key $key --interval 10 notices 300 placement default
 
 # Change intervals and feed switches together
-& $python .\checker_status.py --key $key interval 10 --feed notices=off --feed internship_company=on
+& $python .\checker_status.py --key $key --interval 10 --feed notices=off --feed internship_company=on
 
 # Change only feed switches
 & $python .\checker_status.py --key $key --feed notices=off --feed placement_company=off
@@ -188,42 +190,42 @@ The `interval` subcommand reads or changes the shared polling default and per-fe
 & $python .\checker_status.py --key $key --defaults
 ```
 
-Interval names are case-insensitive: `notices`; `placement` or `placement_company`; `internship` or `internship_company`. For repeated switches, `--feed` accepts the exact names `notices`, `placement_company`, and `internship_company`, followed by `=on` or `=off`. `--feed` can be used by itself or with an interval **change**, but not with an interval read or `--defaults`. The hidden compatibility spelling `--interval N` still sets the shared default; new commands should use `interval N`.
+Interval names are case-insensitive: `notices`; `placement` or `placement_company`; `internship` or `internship_company`. For repeated switches, `--feed` accepts the exact names `notices`, `placement_company`, and `internship_company`, followed by `=on` or `=off`. `--feed` can be used by itself or with an interval **change**, but not with an interval read or `--defaults`.
 
 Per-feed overrides are stored in `.local-checker/feed-intervals.json`. A compatibility mirror in `settings.json` helps older adjacent runtimes preserve a safe schedule. If an older runtime cannot confirm a requested override, the CLI reports that rather than claiming the change was applied.
 
 #### Master power: pause and resume the managed worker
 
 ```powershell
-# Show desired/applied master state, module switches, timers, and cadence values
-& $python .\checker_status.py --key $key power status
+# Ask the Home Lab supervisor for its current applied power, module, and cadence state
+& $python .\checker_status.py --key $key --power status
 
 # Pause until someone turns it back on
-& $python .\checker_status.py --key $key power off
+& $python .\checker_status.py --key $key --power off
 
 # Pause for a duration, in seconds; example is seven days
-& $python .\checker_status.py --key $key power off --for 604800
+& $python .\checker_status.py --key $key --power off --for 604800
 
 # Resume immediately
-& $python .\checker_status.py --key $key power on
+& $python .\checker_status.py --key $key --power on
 ```
 
-The timed duration is **15 seconds to 2,592,000 seconds (30 days)**. The timer begins when the supervisor applies the request, not when the laptop queues it. `power on` is an explicit resume and queues a catch-up cleanup sweep. Master-off pauses the worker's normal feeds, heartbeat, app-version checks, and Checker update checks. The supervisor remains alive to read the power mailbox; this does not stop Docker or the container. While master-paused, normal status/settings/stats/log/worker mailboxes cannot receive worker replies. The power mailbox and its cadence remain available. A separate Windows tray instance is unaffected.
+The timed duration is **15 seconds to 2,592,000 seconds (30 days)**. The timer begins when the supervisor applies the request, not when the laptop queues it. `--power on` is an explicit resume and queues a catch-up cleanup sweep. Master-off pauses the worker's normal feeds, heartbeat, app-version checks, and Checker update checks. The supervisor remains alive to read the power mailbox; this does not stop Docker or the container. While master-paused, normal status/settings/stats/log/worker mailboxes cannot receive worker replies. The power mailbox and its cadence remain available. A separate Windows tray instance is unaffected.
 
 #### Modules: turn individual Home Lab functions on or off
 
 ```powershell
-# List all module states and resume timers
-& $python .\checker_status.py --key $key module
+# Ask the Home Lab supervisor for all applied module states and resume timers
+& $python .\checker_status.py --key $key --module
 
 # Turn a module off until it is turned on manually
-& $python .\checker_status.py --key $key module heartbeat off
+& $python .\checker_status.py --key $key --module heartbeat off
 
 # Turn it off temporarily; example is five days
-& $python .\checker_status.py --key $key module heartbeat off --for 432000
+& $python .\checker_status.py --key $key --module heartbeat off --for 432000
 
 # Turn a module back on and cancel its pending resume timer
-& $python .\checker_status.py --key $key module heartbeat on
+& $python .\checker_status.py --key $key --module heartbeat on
 ```
 
 The accepted modules and effects are:
@@ -240,15 +242,15 @@ Module aliases are described in the cadence table below and can also be used for
 #### Cadence: change how often background work runs
 
 ```powershell
-# List each cadence, its current value, and allowed range
-& $python .\checker_status.py --key $key cadence
+# Ask the Home Lab supervisor for applied cadence values
+& $python .\checker_status.py --key $key --cadence
 
 # Set a cadence using a whole number of seconds
-& $python .\checker_status.py --key $key cadence power-mailbox 60
-& $python .\checker_status.py --key $key cadence mailboxes 30
-& $python .\checker_status.py --key $key cadence heartbeat 60
-& $python .\checker_status.py --key $key cadence app-versions 1800
-& $python .\checker_status.py --key $key cadence checker-updates 7200
+& $python .\checker_status.py --key $key --cadence power-mailbox 60
+& $python .\checker_status.py --key $key --cadence mailboxes 30
+& $python .\checker_status.py --key $key --cadence heartbeat 60
+& $python .\checker_status.py --key $key --cadence app-versions 1800
+& $python .\checker_status.py --key $key --cadence checker-updates 7200
 ```
 
 Cadence values are whole seconds. The supported names, aliases, defaults, and limits are:
@@ -261,7 +263,7 @@ Cadence values are whole seconds. The supported names, aliases, defaults, and li
 | App release-policy checks | `app-versions`, `app-version-checks`, `app_versions` | 300 sec (5 min) | 300–86,400 sec (5 min–24 hr) |
 | Checker self-update checks | `checker-updates`, `self-updates`, `checker_updates` | 3,600 sec (1 hr) | 300–86,400 sec (5 min–24 hr) |
 
-Cadence changes are acknowledged as queued, then applied by the supervisor. Read `cadence` or `power status` to see the applied values. The active mailbox cadence controls normal command polling; the power-mailbox cadence controls how often the supervisor checks for a resume while master-paused. Fixed safety/watchdog loops are not remote cadence settings. Changing the heartbeat cadence also changes the freshness window used to interpret a healthy host.
+Cadence changes are acknowledged as queued, then applied by the supervisor. Run `--cadence` or `--power status` to ask the supervisor for the applied values. The active mailbox cadence controls normal command polling; the power-mailbox cadence controls how often the supervisor checks for a resume while master-paused. Fixed safety/watchdog loops are not remote cadence settings. Changing the heartbeat cadence also changes the freshness window used to interpret a healthy host.
 
 #### Other accepted options and combinations
 
@@ -273,9 +275,9 @@ Cadence changes are acknowledged as queued, then applied by the supervisor. Read
 & $python .\checker_status.py --help
 ```
 
-`--key PATH` is required for every remote command and must point to the authorized laptop service-account JSON. `--database NAME` is optional. `--for SECONDS` is accepted only by `power off` and `module NAME off`. `--output PATH` is for `--logs recent|all`. `--feed` may be repeated, but only to change feed switches alone or alongside an interval setter. `--defaults` cannot be combined with `--feed`. Power, module, and cadence commands cannot be combined with other action flags. For `interval`, either set the shared default and/or one or more feed pairs in a single invocation, or call `interval` alone to read settings.
+`--key PATH` is required for every remote command and must point to the authorized laptop service-account JSON. `--database NAME` is optional. Use `--power [status|on|off]`, `--module [NAME on|off]`, `--cadence [NAME SECONDS]`, and `--interval [DEFAULT [FEED SECONDS]...]`; omit values to query the Home Lab or read polling settings. `--for SECONDS` is accepted only with power off or module off. `--output PATH` is for `--logs recent|all`. `--feed` may be repeated, but only to change feed switches alone or alongside an interval setter. `--defaults` cannot be combined with `--feed`. These commands cannot be combined with unrelated action flags. Bare positional command forms are rejected.
 
-Remote status, stats, log, and settings requests wait for a mailbox response based on the active mailbox cadence. Power, module, and cadence changes return once queued and must be checked separately. If a command gets no response, the Home Lab may be stopped, Firestore may be unreachable, master power may be off, or the running runtime may not support that command.
+Power, module, and cadence status requests are written to the shared `checker_status/homelab_control/mailboxes/power` document and wait for the running supervisor to reply with its applied state. They do not display laptop-side defaults as if they were live state. The request and reply IDs are visible in that document. If the document did not exist, the status query creates it as a mailbox request; the supervisor initializes and replies with its effective state. If no reply arrives, the supervisor may be stopped or Firestore may be unreachable. Configuration changes update the same shared document and return once queued; ask for status afterward to confirm application. Other status, stats, log, and settings requests use their named mailboxes and wait for a Home Lab response based on the active mailbox cadence.
 
 ## How managed Checker updates work
 
@@ -291,7 +293,7 @@ The Home Lab can inspect the public Noticeboard V2 and Placement V2 GitHub relea
 
 ## Logs and troubleshooting
 
-Checker writes separate worker, audit, supervisor, bootstrap, and update-helper logs under its runtime directory. Log timestamps and daily rotation labels use IST. The audit log records administrative actions and outcomes; it avoids logging service-account keys, authorization headers, or command request payloads.
+Checker writes separate worker, audit, supervisor, bootstrap, and update-helper logs under its runtime directory. Log timestamps and daily rotation labels use IST. Supervisor audit entries include power/module actions, requested cadence values, timed pause durations, and timer-expiry events; they avoid service-account keys, authorization headers, and command request payloads.
 
 | Symptom | First checks |
 | --- | --- |
