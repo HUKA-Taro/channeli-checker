@@ -31,6 +31,8 @@ class HeartbeatTests(unittest.TestCase):
         public = batch.set.call_args.args[1]
         hosts = batch.update.call_args.args[1]["hosts"]
         self.assertEqual(hosts["local"]["expires_at"], now + checker_status.HOST_TTL)
+        expected_expiry = max(entry["expires_at"] for entry in hosts.values())
+        self.assertEqual(public["expires_at"], expected_expiry)
         return public, hosts
 
     def test_bad_feed_does_not_suppress_other_feed_or_host_heartbeat(self):
@@ -85,6 +87,7 @@ class HeartbeatTests(unittest.TestCase):
         roster = client.batch.return_value.update.call_args.args[1]["hosts"]
         public = client.batch.return_value.set.call_args.args[1]
         self.assertEqual(roster["local"]["expires_at"], now + timedelta(hours=3))
+        self.assertEqual(public["expires_at"], now + timedelta(hours=3))
         self.assertFalse(public["notices"])
 
     def test_disabled_heartbeat_publishes_false_for_all_feed_flags(self):
@@ -106,6 +109,7 @@ class HeartbeatTests(unittest.TestCase):
             checker_status.publish_heartbeat(client, "local", {}, force_offline=True, retire=True)
         public = client.batch.return_value.set.call_args.args[1]
         self.assertTrue(public["notices"])
+        self.assertEqual(public["expires_at"], now + timedelta(minutes=5))
         hosts = client.batch.return_value.update.call_args.args[1]["hosts"]
         self.assertNotIn("local", hosts)
 
@@ -122,16 +126,19 @@ class HeartbeatTests(unittest.TestCase):
                 self.assertFalse(public["notices"])
 
     def test_malformed_roster_entries_are_pruned_while_valid_hosts_are_combined(self):
-        future = datetime.now(timezone.utc) + timedelta(seconds=30)
+        now = datetime.now(timezone.utc)
+        future = now + timedelta(seconds=30)
+        remote_expiry = now + timedelta(minutes=4)
         public, hosts = self.publish({}, roster={
             "bad-shape": "invalid",
             "bad-expiry": {"expires_at": "invalid", "feeds": {}},
             "naive-expiry": {"expires_at": future.replace(tzinfo=None), "feeds": {}},
             "bad-feeds": {"expires_at": future, "feeds": []},
-            "remote": {"expires_at": future, "feeds": {"notices": True}},
+            "remote": {"expires_at": remote_expiry, "feeds": {"notices": True}},
         })
         self.assertEqual(set(hosts), {"local", "remote"})
         self.assertTrue(public["notices"])
+        self.assertEqual(public["expires_at"], remote_expiry)
 
     def test_malformed_roster_map_does_not_block_publication(self):
         public, hosts = self.publish({}, roster=["invalid"])

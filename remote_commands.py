@@ -69,7 +69,7 @@ def _format_power_status(data, *, now=None):
         if type(duration) is int and duration > 0:
             lines.append(f"Scheduled resume: {format_seconds(duration)} after the supervisor applies the pause")
         else:
-            lines.append("Scheduled resume: none (manual power on required)")
+            lines.append("Scheduled resume: none (--power on required)")
     lines.append(f"Power mailbox check: {format_seconds(power_interval)}")
     lines.append("Modules:")
     for name in ("mailboxes", "heartbeat", "app_versions", "checker_updates"):
@@ -96,6 +96,52 @@ def _format_power_status(data, *, now=None):
     return "\n".join(lines)
 
 
+def _request_control_status(client, ref, kind):
+    """Ask the running supervisor for its applied power/module/cadence state."""
+    options = {"timeout": 5, "retry": None}
+    request_id = uuid4().hex
+    snapshot = ref.get(**options)
+    current = snapshot.to_dict() or {}
+    config = _power_config(current, now=_snapshot_time(snapshot))
+    timeout = config["cadences"]["power_mailbox"] + 30
+    fields = {
+        "status_request_id": request_id,
+        "status_request_kind": kind,
+        "status_requested_at": SERVER_TIMESTAMP,
+    }
+    if snapshot.exists:
+        ref.update(fields, option=client.write_option(last_update_time=snapshot.update_time), **options)
+    else:
+        ref.create(fields, **options)
+
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        latest = ref.get(**options)
+        data = latest.to_dict() or {}
+        if data.get("status_request_id") != request_id:
+            raise ValueError("A newer status request replaced this one; retry the command.")
+        if data.get("status_response_request_id") == request_id:
+            response = data.get("status_response")
+            from runtime_control import SERVICE_CADENCE_BOUNDS, SERVICE_MODULES
+            if (not isinstance(response, dict)
+                    or not isinstance(response.get("desired_state"), str)
+                    or response.get("desired_state") not in {"active", "paused"}
+                    or not isinstance(response.get("applied_state"), str)
+                    or response.get("applied_state") not in {"active", "paused"}
+                    or not isinstance(response.get("modules"), dict)
+                    or not isinstance(response.get("cadences"), dict)
+                    or any(name not in response["modules"] for name in SERVICE_MODULES)
+                    or any(name not in response["cadences"] for name in SERVICE_CADENCE_BOUNDS)):
+                raise ValueError("The Home Lab returned an incomplete control-status reply.")
+            print(_format_power_status(response, now=_snapshot_time(latest)))
+            return 0
+        time.sleep(2)
+    raise ValueError(
+        f"No power-status reply from the Home Lab within {format_seconds(timeout)}. "
+        "Check that its supervisor is running and can access Firestore."
+    )
+
+
 def execute_control(client, control):
     """Read or update the supervisor-owned power/config document."""
     from checker_status import mailbox_ref
@@ -103,20 +149,15 @@ def execute_control(client, control):
     ref = mailbox_ref(client, "power")
     kind = control["kind"]
 
-    if kind == "power" and control["action"] == "status":
-        snapshot = ref.get(**options)
-        data = snapshot.to_dict() or {}
-        print(_format_power_status(data, now=_snapshot_time(snapshot)))
-        return 0
+    if ((kind == "power" and control["action"] == "status")
+            or control.get("action") == "list"):
+        return _request_control_status(client, ref, kind)
 
     for _ in range(3):
         snapshot = ref.get(**options)
         current = snapshot.to_dict() or {}
         config = _power_config(current, now=_snapshot_time(snapshot))
         current_poll_interval = config["cadences"]["power_mailbox"]
-        if control.get("action") == "list":
-            print(_format_power_status(current, now=_snapshot_time(snapshot)))
-            return 0
         request_id = uuid4().hex
         last_control = {
             "kind": kind, "action": control["action"],
@@ -172,7 +213,7 @@ def execute_control(client, control):
                 ref.create(fields, **options)
             detail = (" Timed duration starts when the supervisor applies the change."
                       if timer_starts_after_apply else "")
-            print(f"Queued. Supervisor checks within {format_seconds(current_poll_interval)}; `power status` shows when it is applied.{detail}")
+            print(f"Queued. Supervisor checks within {format_seconds(current_poll_interval)}; `--power status` shows when it is applied.{detail}")
             return 0
         except (FailedPrecondition, AlreadyExists):
             continue

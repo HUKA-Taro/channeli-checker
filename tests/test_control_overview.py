@@ -105,6 +105,29 @@ class ControlOverviewTests(unittest.TestCase):
         self.assertEqual(update.call_count, 2)
         self.assertEqual(mailbox.get.call_count, 2)
 
+    def test_heartbeat_cadence_change_publishes_new_public_expiry_immediately(self):
+        clock = [0]
+        stop = Mock()
+        stop.is_set.side_effect = [False, False, True]
+        stop.wait.side_effect = lambda seconds: clock.__setitem__(0, clock[0] + 31)
+        heartbeat_config = lambda interval: {
+            "modules": {"heartbeat": True, "mailboxes": False,
+                        "app_versions": True, "checker_updates": True},
+            "cadences": {"heartbeat": interval, "mailboxes": 15,
+                         "app_versions": 300, "checker_updates": 3600,
+                         "power_mailbox": 60},
+        }
+        with (
+            patch.object(checker_status, "mailbox_until_available", return_value=(self.client, Mock())),
+            patch.object(checker_status, "publish_heartbeat", return_value=True) as heartbeat,
+            patch.object(runtime_control, "service_config",
+                         side_effect=[heartbeat_config(30), heartbeat_config(120)]),
+            patch.object(runtime_control, "write_json"),
+            patch.object(checker_status.time, "monotonic", side_effect=lambda: clock[0]),
+        ):
+            checker_status.respond(None, "checker-status", SimpleNamespace(data=None), stop)
+        self.assertEqual(heartbeat.call_count, 2)
+
     def test_actual_sdk_serializes_overview_as_field_merge(self):
         from google.auth.credentials import AnonymousCredentials
         from google.cloud.firestore import Client

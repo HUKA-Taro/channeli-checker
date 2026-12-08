@@ -112,11 +112,34 @@ class PowerReference:
             raise FailedPrecondition("Power settings changed")
         self.data.update(fields)
         self.version += 1
+        self._reply_to_status(fields)
 
     def create(self, fields, **_kwargs):
         if self.data is not None:
             raise FailedPrecondition("Power document already exists")
         self.data = dict(fields)
+        self.version += 1
+        self._reply_to_status(fields)
+
+    def _reply_to_status(self, fields):
+        request_id = fields.get("status_request_id")
+        if not request_id:
+            return
+        data = self.data or {}
+        config = runtime_control.normalize_service_config(data)
+        response = {
+            "desired_state": data.get("desired_state", "active"),
+            "applied_state": data.get("applied_state", "active"),
+            "resume_at": data.get("resume_at"),
+            "power_resume_after_seconds": data.get("power_resume_after_seconds"),
+            "modules": config["modules"],
+            "cadences": config["cadences"],
+            "module_resume_at": data.get("module_resume_at", {}),
+            "module_resume_after_seconds": data.get("module_resume_after_seconds", {}),
+            "request_id": data.get("request_id"),
+            "applied_request_id": data.get("applied_request_id"),
+        }
+        self.data.update(status_response_request_id=request_id, status_response=response)
         self.version += 1
 
 
@@ -227,12 +250,12 @@ class RemoteCommandTests(unittest.TestCase):
             with self.subTest(values=values), self.assertRaises(ValueError):
                 checker_status.parse_interval_command(values)
 
-    def test_interval_positional_syntax_routes_to_existing_remote_settings(self):
+    def test_interval_flag_routes_to_existing_remote_settings(self):
         with patch.object(checker_status, "mailbox", return_value=(object(), object())), \
                 patch.object(checker_status, "remote_mailbox_policy", return_value=(True, 15, None)), \
                 patch("remote_commands.execute", return_value=0) as execute, \
                 patch("sys.argv", ["checker_status.py", "--key", "unused.json",
-                                    "interval", "placement", "60", "--feed", "notices=off"]):
+                                    "--interval", "placement", "60", "--feed", "notices=off"]):
             self.assertEqual(checker_status.main(), 0)
         args = execute.call_args.args[1]
         self.assertEqual(args.interval_command, {
@@ -240,7 +263,7 @@ class RemoteCommandTests(unittest.TestCase):
         })
         self.assertEqual(args.feed, ["notices=off"])
 
-    def test_legacy_interval_flag_remains_supported_for_existing_scripts(self):
+    def test_interval_flag_sets_default_and_accepts_feed_switches(self):
         with patch.object(checker_status, "mailbox", return_value=(object(), object())), \
                 patch.object(checker_status, "remote_mailbox_policy", return_value=(True, 15, None)), \
                 patch("remote_commands.execute", return_value=0) as execute, \
@@ -298,15 +321,80 @@ class RemoteCommandTests(unittest.TestCase):
             with self.subTest(command=command, values=values), self.assertRaises(ValueError):
                 checker_status.parse_control_command(command, values, duration)
 
-    def test_power_command_line_routes_to_control_mailbox_request(self):
+    def test_positional_control_syntax_is_rejected(self):
+        for command in (("interval", "5"), ("power", "status"),
+                        ("module", "heartbeat", "off"), ("cadence", "heartbeat", "60")):
+            with self.subTest(command=command), \
+                    patch("sys.argv", ["checker_status.py", "--key", "unused.json", *command]), \
+                    patch("sys.stderr", new_callable=io.StringIO):
+                with self.assertRaises(SystemExit) as raised:
+                    checker_status.main()
+                self.assertEqual(raised.exception.code, 2)
+
+    def test_power_flag_routes_to_control_mailbox_request(self):
         with patch.object(checker_status, "mailbox", return_value=(object(), object())), \
                 patch("remote_commands.execute", return_value=0) as execute, \
                 patch("sys.argv", ["checker_status.py", "--key", "unused.json",
-                                    "power", "off", "--for", "604800"]):
+                                    "--power", "off", "--for", "604800"]):
             self.assertEqual(checker_status.main(), 0)
         self.assertEqual(execute.call_args.args[1].control_command, {
             "kind": "power", "action": "off", "duration_seconds": 604800,
         })
+
+    def test_control_status_flag_asks_supervisor_and_displays_its_reply(self):
+        ref = PowerReference({"desired_state": "paused", "applied_state": "paused"})
+        original_update = ref.update
+
+        def supervisor_reply(fields, **kwargs):
+            original_update(fields, **kwargs)
+            if "status_request_id" in fields:
+                request_id = fields["status_request_id"]
+                ref.data.update(
+                    status_response_request_id=request_id,
+                    status_response={
+                        "desired_state": "paused", "applied_state": "paused",
+                        "modules": {
+                            "mailboxes": True, "heartbeat": False,
+                            "app_versions": True, "checker_updates": True,
+                        },
+                        "cadences": {
+                            "power_mailbox": 60, "mailboxes": 15, "heartbeat": 120,
+                            "app_versions": 300, "checker_updates": 3600,
+                        },
+                        "module_resume_at": {},
+                    },
+                )
+
+        ref.update = supervisor_reply
+        with patch("checker_status.mailbox_ref", return_value=ref), \
+                patch("sys.stdout", new_callable=io.StringIO) as output:
+            self.assertEqual(remote_commands.execute_control(FakeMailboxClient(), {
+                "kind": "power", "action": "status",
+            }), 0)
+        self.assertIn("Home Lab: paused (currently applied: paused)", output.getvalue())
+        self.assertIn("Heartbeat: off", output.getvalue())
+        self.assertTrue(ref.data["status_request_id"])
+
+    def test_flag_command_forms_route_to_control_requests(self):
+        cases = (
+            (["--power"], {"kind": "power", "action": "status"}),
+            (["--module"], {"kind": "module", "action": "list"}),
+            (["--cadence"], {"kind": "cadence", "action": "list"}),
+            (["--power", "off"], {"kind": "power", "action": "off", "duration_seconds": None}),
+            (["--module", "heartbeat", "off"], {
+                "kind": "module", "name": "heartbeat", "action": "off", "duration_seconds": None,
+            }),
+            (["--cadence", "heartbeat", "600"], {
+                "kind": "cadence", "action": "set", "name": "heartbeat", "seconds": 600,
+            }),
+        )
+        for arguments, expected in cases:
+            with self.subTest(arguments=arguments), \
+                    patch.object(checker_status, "mailbox", return_value=(object(), object())), \
+                    patch("remote_commands.execute", return_value=0) as execute, \
+                    patch("sys.argv", ["checker_status.py", "--key", "unused.json", *arguments]):
+                self.assertEqual(checker_status.main(), 0)
+                self.assertEqual(execute.call_args.args[1].control_command, expected)
 
     def test_power_pause_request_and_newer_resume_replace_unapplied_request(self):
         ref = PowerReference()
