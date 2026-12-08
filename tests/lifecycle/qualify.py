@@ -384,7 +384,10 @@ class ReleaseQualification(unittest.TestCase):
         self.update()
         failed_path = str(self.state / "releases" / git(self.origin, "rev-parse", failed_tag))
         self.wait("failed candidate rolls back to the published baseline", lambda: (
-            self.read("runtime.json").get("runtime_version") == self.baseline and self.healthy()
+            self.read("update-status.json").get("state") == "rolled_back"
+            and self.read("update-status.json").get("failed_release") == failed_path
+            and self.read("runtime.json").get("runtime_version") == self.baseline
+            and self.healthy()
         ), timeout=900)
         self.assertEqual(json.loads(sidecar_path.read_text())["feed_intervals"], expected)
         self.assertEqual(self.read("settings.json")["interval"], max(expected.values()))
