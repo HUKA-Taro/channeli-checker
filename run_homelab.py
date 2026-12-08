@@ -15,6 +15,9 @@ import threading
 import time
 import math
 
+# Test comment to force bootstap update to check current logic
+
+
 ROOT = Path(__file__).resolve().parent
 SOURCE_ROOT = Path(os.environ.get("CHECKER_SOURCE_ROOT", str(ROOT))).resolve()
 RUNTIME = Path(os.environ.get("CHECKER_RUNTIME_DIR", str(ROOT / ".local-checker"))).resolve()
