@@ -289,7 +289,15 @@ class ReleaseQualification(unittest.TestCase):
                 and 0 <= time.time() - heartbeat.get("at", 0) < 60)
 
     def assert_persistence(self):
-        self.assertEqual(self.read("settings.json"), self.persisted_settings)
+        saved_settings = self.read("settings.json")
+        expected_settings = dict(self.persisted_settings)
+        # v1.2 adds a compatibility marker to the shared settings mirror. It
+        # must not affect whether the user-facing polling settings persisted.
+        saved_marker = saved_settings.pop("feed_intervals_sidecar", None)
+        expected_settings.pop("feed_intervals_sidecar", None)
+        if saved_marker is not None:
+            self.assertIs(saved_marker, True)
+        self.assertEqual(saved_settings, expected_settings)
         snapshot = self.read("poll-state.json")
         self.assertEqual(snapshot.get("qualification_marker"), self.snapshot_marker,
                          "The original snapshot was lost or silently re-baselined")
