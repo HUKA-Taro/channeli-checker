@@ -4,6 +4,7 @@ import ast
 import hashlib
 import json
 import logging
+import math
 import os
 from pathlib import Path
 import re
@@ -12,9 +13,15 @@ import subprocess
 import sys
 import threading
 import time
+from datetime import datetime, timezone
+from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
-from runtime_control import RUNTIME, audit_event, configure_logging, scheduler_interval, read_json, write_json
+from runtime_control import (
+    RUNTIME, audit_event, cleanup_exports, configure_logging, normalize_service_config,
+    persistent_host_id, read_json, scheduler_interval, service_config, write_json,
+    write_service_config,
+)
 
 ROOT = Path(__file__).resolve().parent
 SOURCE = Path(os.environ.get("CHECKER_SOURCE_ROOT", str(ROOT))).resolve()
@@ -28,6 +35,25 @@ WORKER_STABLE_SECONDS = 30
 WORKER_RECOVERY_SECONDS = 300
 WORKER_HEALTH_GRACE_SECONDS = 120
 MIN_WORKER_HEALTH_AGE_SECONDS = 300
+POWER_MAILBOX_RETRY_BASE_SECONDS = 15
+POWER_MAILBOX_RETRY_MAX_SECONDS = 300
+LOG_CLEANUP_INTERVAL_SECONDS = 3600
+LOG_CLEANUP_RETRY_SECONDS = 60
+
+
+def next_log_cleanup_deadline(last_sweep_at, *, now_wall=None, now_monotonic=None):
+    now_wall = time.time() if now_wall is None else now_wall
+    now_monotonic = time.monotonic() if now_monotonic is None else now_monotonic
+    if type(last_sweep_at) not in (int, float) or not math.isfinite(last_sweep_at):
+        return now_monotonic
+    if last_sweep_at > now_wall:
+        return now_monotonic
+    delay = max(0, last_sweep_at + LOG_CLEANUP_INTERVAL_SECONDS - now_wall)
+    return now_monotonic + delay
+
+
+def log_cleanup_due(cleanup_pending, now, next_sweep, next_retry):
+    return now >= next_retry and (cleanup_pending or now >= next_sweep)
 
 
 def git(*args, cwd=None):
@@ -210,6 +236,350 @@ def bootstrap_alive():
     return owner is None or owner == str(os.getppid())
 
 
+def _timestamp_seconds(value):
+    if isinstance(value, datetime):
+        return (value if value.tzinfo else value.replace(tzinfo=timezone.utc)).timestamp()
+    if isinstance(value, str):
+        try:
+            parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+            return (parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)).timestamp()
+        except ValueError:
+            return None
+    if type(value) in (int, float) and math.isfinite(value):
+        return float(value)
+    return None
+
+
+class PowerController:
+    """Supervisor-owned low-frequency controller that remains alive while paused."""
+
+    def __init__(self, key_path):
+        self.key_path = Path(key_path)
+        saved = read_json("power-state.json")
+        self.has_local_state = bool(saved)
+        self.local_sync_pending = saved.get("sync_pending") is True
+        self.cleanup_lock = threading.RLock()
+        self.config_sync_pending = read_json("service-config-sync.json").get("pending") is True
+        saved_generation = saved.get("cleanup_generation", 0)
+        self.cleanup_generation = saved_generation if type(saved_generation) is int and saved_generation >= 0 else 0
+        saved_mode = saved.get("mode")
+        if not isinstance(saved_mode, str) or saved_mode not in {"active", "paused"}:
+            saved_mode = "active"
+        self.mode = "paused" if self.local_sync_pending or self.config_sync_pending else saved_mode
+        self.resume_at = _timestamp_seconds(saved.get("resume_at"))
+        self.request_id = saved.get("request_id")
+        self.cleanup_pending = saved.get("cleanup_pending") is True
+        self.client = None
+        self.ref = None
+        self.next_poll = 0
+        self.failures = 0
+        self.last_transition = None
+
+    def _connect(self):
+        if self.ref is not None:
+            return
+        from checker_status import mailbox, mailbox_ref
+        self.client, _ = mailbox(self.key_path, "checker-status")
+        self.ref = mailbox_ref(self.client, "power")
+
+    def _save_local(self):
+        with self.cleanup_lock:
+            write_json("power-state.json", {
+                "mode": self.mode,
+                "resume_at": self.resume_at,
+                "request_id": self.request_id,
+                "cleanup_pending": self.cleanup_pending,
+                "cleanup_generation": self.cleanup_generation,
+                "sync_pending": False,
+                "at": time.time(),
+            })
+        self.has_local_state = True
+        self.local_sync_pending = False
+
+    def _save_local_intent(self, mode, resume_at, request_id):
+        with self.cleanup_lock:
+            write_json("power-state.json", {
+                "mode": mode,
+                "resume_at": resume_at,
+                "request_id": request_id,
+                "cleanup_pending": self.cleanup_pending,
+                "cleanup_generation": self.cleanup_generation,
+                "sync_pending": True,
+                "at": time.time(),
+            })
+        self.has_local_state = True
+        self.local_sync_pending = True
+
+    def cleanup_state(self):
+        with self.cleanup_lock:
+            return self.cleanup_pending, self.cleanup_generation
+
+    def queue_cleanup(self):
+        with self.cleanup_lock:
+            if not self.cleanup_pending:
+                self.cleanup_generation += 1
+            self.cleanup_pending = True
+            return self.cleanup_generation
+
+    def _set_mode(self, mode, resume_at=None, request_id=None, *, cleanup_on_resume=False):
+        with self.cleanup_lock:
+            previous = self.mode
+            self.mode = mode
+            self.resume_at = resume_at
+            if mode == "paused":
+                # A sweep belongs to an explicit force-resume session. If that
+                # session is paused again, wait for the next explicit power on.
+                if previous != "paused" or self.cleanup_pending:
+                    self.cleanup_generation += 1
+                self.cleanup_pending = False
+            elif previous == "paused" and mode == "active" and cleanup_on_resume:
+                self.queue_cleanup()
+        if request_id is not None:
+            self.request_id = request_id
+        if previous != mode:
+            self.last_transition = "paused" if mode == "paused" else "resumed"
+            logging.info("Power controller changed from %s to %s", previous, mode)
+        else:
+            self.last_transition = None
+        self._save_local()
+
+    def _schedule_next_poll(self, config, now_seconds):
+        deadlines = [self.resume_at] if self.mode == "paused" else []
+        deadlines.extend(config["module_resume_at"].values())
+        delays = [config["cadences"]["power_mailbox"]]
+        delays.extend(max(0, deadline - now_seconds) for deadline in deadlines
+                      if deadline is not None)
+        self.next_poll = time.monotonic() + min(delays)
+
+    def poll(self, *, force=False):
+        cadence = service_config()["cadences"]["power_mailbox"]
+        if not force and time.monotonic() < self.next_poll:
+            return {"transition": None, "config_changed": False}
+        self.next_poll = time.monotonic() + cadence
+        try:
+            self._connect()
+            from checker_status import RPC_OPTIONS
+            snapshot = self.ref.get(**RPC_OPTIONS)
+        except Exception as error:
+            self.failures += 1
+            delay = min(
+                POWER_MAILBOX_RETRY_MAX_SECONDS,
+                POWER_MAILBOX_RETRY_BASE_SECONDS * (2 ** min(self.failures - 1, 5)),
+            )
+            self.next_poll = time.monotonic() + delay
+            logging.warning("Power mailbox unavailable; retaining %s mode (%s)",
+                            self.mode, type(error).__name__)
+            return {"transition": None, "config_changed": False}
+        self.failures = 0
+
+        data = snapshot.to_dict() or {}
+        if not snapshot.exists:
+            if not self.has_local_state:
+                self._set_mode("active")
+            return {"transition": None, "config_changed": False}
+
+        server_now = snapshot.read_time or datetime.now(timezone.utc)
+        server_now = server_now if server_now.tzinfo else server_now.replace(tzinfo=timezone.utc)
+        now_seconds = server_now.timestamp()
+        desired = data.get("desired_state", self.mode)
+        if not isinstance(desired, str) or desired not in {"active", "paused"}:
+            desired = self.mode
+        resume_at = _timestamp_seconds(data.get("resume_at"))
+        updates = {}
+        duration = data.get("power_resume_after_seconds")
+        if desired == "paused" and resume_at is None and type(duration) is int and 15 <= duration <= 30 * 86400:
+            resume_at = now_seconds + duration
+            updates["resume_at"] = datetime.fromtimestamp(resume_at, timezone.utc)
+            updates["power_resume_after_seconds"] = None
+        elif desired == "paused" and duration is not None:
+            updates["power_resume_after_seconds"] = None
+        if desired == "active":
+            resume_at = None
+            if data.get("resume_at") is not None or data.get("power_resume_after_seconds") is not None:
+                updates.update(resume_at=None, power_resume_after_seconds=None)
+        elif data.get("resume_at") is not None and _timestamp_seconds(data.get("resume_at")) is None:
+            # Keep a malformed pause safely paused, but remove the unusable timer so
+            # status and future edits do not keep carrying invalid timestamp data.
+            updates["resume_at"] = None
+        expired_pause = desired == "paused" and resume_at is not None and resume_at <= now_seconds
+        if expired_pause:
+            desired, resume_at = "active", None
+            updates.update(desired_state="active", resume_at=None,
+                           power_resume_after_seconds=None)
+
+        cadences = data.get("cadences", {})
+        modules = data.get("modules", {})
+        module_resume_at = data.get("module_resume_at", {})
+        module_resume_after = data.get("module_resume_after_seconds", {})
+        cadences = dict(cadences) if isinstance(cadences, dict) else {}
+        modules = dict(modules) if isinstance(modules, dict) else {}
+        module_resume_at = dict(module_resume_at) if isinstance(module_resume_at, dict) else {}
+        module_resume_after = dict(module_resume_after) if isinstance(module_resume_after, dict) else {}
+        for name, seconds in module_resume_after.items():
+            if (name in modules and modules[name] is False and type(seconds) is int
+                    and 15 <= seconds <= 30 * 86400 and name not in module_resume_at):
+                module_resume_at[name] = datetime.fromtimestamp(now_seconds + seconds, timezone.utc)
+        if module_resume_after:
+            updates["module_resume_after_seconds"] = {}
+
+        raw_config = {"cadences": cadences, "modules": modules,
+                      "module_resume_at": module_resume_at}
+        config = normalize_service_config(raw_config, now=now_seconds)
+        previous_config = service_config()
+        config_changed = config != previous_config
+        if config_changed:
+            # The remote document is authoritative. Persist a local gate before
+            # acknowledging it so a crash cannot restart with stale module flags.
+            self.config_sync_pending = True
+            write_json("service-config-sync.json", {"pending": True, "at": time.time()})
+        stored_resume_at = _timestamp_seconds(data.get("resume_at"))
+        if (data.get("desired_state", "active") != desired
+                or (stored_resume_at is None) != (resume_at is None)
+                or (stored_resume_at is not None and resume_at is not None
+                    and abs(stored_resume_at - resume_at) > 1)):
+            updates.update(
+                desired_state=desired,
+                resume_at=(datetime.fromtimestamp(resume_at, timezone.utc)
+                           if resume_at is not None else None),
+            )
+        normalized_timers = {
+            name: datetime.fromtimestamp(at, timezone.utc)
+            for name, at in config["module_resume_at"].items()
+        }
+        raw_timer_seconds = {name: _timestamp_seconds(at) for name, at in module_resume_at.items()}
+        timers_changed = (
+            set(raw_timer_seconds) != set(config["module_resume_at"])
+            or any(abs(raw_timer_seconds.get(name, 0) - at) > 1
+                   for name, at in config["module_resume_at"].items())
+        )
+        if (data.get("cadences") != config["cadences"]
+                or data.get("modules") != config["modules"] or timers_changed
+                or module_resume_after):
+            updates.update(cadences=config["cadences"], modules=config["modules"],
+                           module_resume_at=normalized_timers,
+                           module_resume_after_seconds={})
+        request_id = data.get("request_id")
+        new_command = bool(request_id and request_id != data.get("applied_request_id"))
+        if new_command:
+            updates.update(applied_request_id=request_id, applied_at=server_now)
+        forced_resume = (
+            self.mode == "paused" and desired == "active"
+            and data.get("forced_resume_cleanup_pending") is True
+        )
+        if forced_resume:
+            # Persist the pending sweep locally before acknowledging its cloud marker.
+            # A process restart between these writes must still perform the cleanup.
+            self.queue_cleanup()
+            updates["forced_resume_cleanup_pending"] = False
+        elif desired == "active" and data.get("forced_resume_cleanup_pending") is True:
+            # A power-on request received while already active needs no resume sweep.
+            updates["forced_resume_cleanup_pending"] = False
+        if data.get("applied_state") != desired:
+            updates.update(applied_state=desired, applied_at=server_now)
+        mode_or_timer_changed = desired != self.mode or resume_at != self.resume_at
+        if mode_or_timer_changed:
+            self._save_local_intent(desired, resume_at if desired == "paused" else None,
+                                    request_id)
+        if updates:
+            try:
+                self.ref.update(
+                    updates,
+                    option=self.client.write_option(last_update_time=snapshot.update_time),
+                    **RPC_OPTIONS,
+                )
+            except Exception as error:
+                # A newer command wins; the next scheduled read applies it.
+                logging.info("Power mailbox acknowledgement deferred (%s)", type(error).__name__)
+                self.failures += 1
+                self.next_poll = time.monotonic() + min(
+                    POWER_MAILBOX_RETRY_MAX_SECONDS,
+                    POWER_MAILBOX_RETRY_BASE_SECONDS * (2 ** min(self.failures - 1, 5)),
+                )
+                return {"transition": None, "config_changed": False,
+                        "previous_mode": self.mode}
+
+        if config_changed:
+            # This state was normalized against Firestore's read time. Do not
+            # re-expire a server-future timer against a skewed local clock.
+            write_service_config(config, expire_timers=False)
+            self.next_poll = time.monotonic() + config["cadences"]["power_mailbox"]
+        if self.config_sync_pending:
+            write_json("service-config-sync.json", {"pending": False, "at": time.time()})
+            self.config_sync_pending = False
+        previous_mode = self.mode
+        last_control = data.get("last_control", {})
+        last_control = last_control if isinstance(last_control, dict) else {}
+        self._set_mode(desired, resume_at if desired == "paused" else None, request_id,
+                       cleanup_on_resume=forced_resume)
+        self._schedule_next_poll(config, now_seconds)
+        if new_command:
+            audit_event("power_control_applied", request_id=request_id,
+                        kind=last_control.get("kind"), action=last_control.get("action"),
+                        target=last_control.get("target"), desired_state=desired)
+        if self.last_transition:
+            audit_event("power_state_changed", state=desired, request_id=request_id)
+        return {"transition": self.last_transition, "config_changed": config_changed,
+                "previous_mode": previous_mode}
+
+    def clear_cleanup_pending(self, generation=None):
+        with self.cleanup_lock:
+            if self.cleanup_pending and (generation is None or generation == self.cleanup_generation):
+                self.cleanup_pending = False
+                self._save_local()
+
+
+def cleanup_after_resume(power, generation=None):
+    """Sweep expired private log exports once after a master pause ends."""
+    pending, current_generation = power.cleanup_state()
+    generation = current_generation if generation is None else generation
+    if not pending or power.client is None or generation != current_generation:
+        return False
+    if cleanup_exports(
+            power.client,
+            should_continue=lambda: power.mode == "active",
+            commit_lock=power.cleanup_lock,
+    ) is not True:
+        return False
+    power.clear_cleanup_pending(generation)
+    return True
+
+
+def start_log_cleanup(power, generation=None):
+    """Run scheduled or force-resume cleanup without blocking worker supervision."""
+    outcome = {"success": False, "cancelled": False, "completed_at": None}
+
+    def run():
+        try:
+            if generation is None:
+                if power.client is not None:
+                    result = cleanup_exports(
+                        power.client,
+                        should_continue=lambda: power.mode == "active",
+                        commit_lock=power.cleanup_lock,
+                    )
+                    outcome["success"] = result is True
+                    outcome["cancelled"] = result is None
+            else:
+                outcome["success"] = cleanup_after_resume(power, generation)
+        except Exception as error:
+            logging.warning("Log cleanup failed; will retry while active (%s)",
+                            type(error).__name__)
+        finally:
+            outcome["completed_at"] = time.time()
+
+    thread = threading.Thread(target=run, name="checker-log-cleanup", daemon=True)
+    thread.cleanup_outcome = outcome
+    thread.cleanup_generation = generation
+    thread.start()
+    return thread
+
+
+def start_resume_cleanup(power):
+    """Start the immediate sweep attached to an explicit force-resume."""
+    _pending, generation = power.cleanup_state()
+    return start_log_cleanup(power, generation)
+
+
 def main():
     configure_logging("supervisor")
     stop = threading.Event()
@@ -229,18 +599,142 @@ def main():
         "bootstrap_root": str(BOOTSTRAP), "started_at": time.time(), "managed": True,
     })
 
+    power = PowerController(sys.argv[1])
+    initial_power = power.poll(force=True)
+    pending_power_transition = initial_power.get("transition")
     worker = None
-    next_update = 0
+    checker_schedule = read_json("checker-update-schedule.json")
+    last_checker_update = checker_schedule.get("last_attempt_at")
+    last_checker_update = float(last_checker_update) if type(last_checker_update) in (int, float) else None
+    checker_rate_limit_until = checker_schedule.get("rate_limit_until")
+    checker_rate_limit_until = (float(checker_rate_limit_until)
+                                if type(checker_rate_limit_until) in (int, float) else 0)
+    initial_services = service_config()
+    last_update_cadence = initial_services["cadences"]["checker_updates"]
+    next_update = (
+        time.monotonic() + max(0, max(
+            last_checker_update + last_update_cadence if last_checker_update is not None else 0,
+            checker_rate_limit_until,
+        ) - time.time())
+    )
+    last_checker_updates_enabled = initial_services["modules"]["checker_updates"]
     failures = 0
     startup = time.monotonic()
+    cleanup_schedule = read_json("log-cleanup-schedule.json")
+    next_cleanup_sweep = next_log_cleanup_deadline(cleanup_schedule.get("last_sweep_at"))
+    next_cleanup_retry = 0
+    cleanup_thread = None
+    cleanup_thread_generation = None
+    services_were_paused = False
     stable_since = None
     ready_worker_pid = None
     observed_worker_cycle = None
+    offline_published = False
+    next_offline_retry = 0
     try:
         while not stop.is_set():
             if not bootstrap_alive():
                 logging.error("Bootstrap exited; stopping its supervised polling worker")
                 return 1
+            transition = pending_power_transition
+            pending_power_transition = None
+            if transition is None:
+                polled = power.poll()
+                transition = polled.get("transition")
+
+            raw_service_config = read_json("service-config.json")
+            normalized_service_config = normalize_service_config(
+                raw_service_config, expire_timers=False,
+            )
+            if raw_service_config != normalized_service_config:
+                write_service_config(normalized_service_config, expire_timers=False)
+
+            if power.mode == "paused" or power.config_sync_pending:
+                if worker is not None:
+                    stop_worker(worker)
+                    worker = None
+                    stable_since = None
+                    ready_worker_pid = None
+                    observed_worker_cycle = None
+                    startup = time.monotonic()
+                    (RUNTIME / "restart-worker").unlink(missing_ok=True)
+                    for marker in ("worker-ready.json", "worker-health.json"):
+                        (RUNTIME / marker).unlink(missing_ok=True)
+                if (not offline_published and power.client is not None
+                        and time.monotonic() >= next_offline_retry):
+                    try:
+                        from checker_status import publish_heartbeat
+                        offline_published = publish_heartbeat(
+                            power.client, persistent_host_id(), {}, force_offline=True, retire=True,
+                        )
+                    except Exception as error:
+                        logging.warning("Could not publish paused Home Lab status: %s",
+                                        type(error).__name__)
+                    if not offline_published:
+                        next_offline_retry = time.monotonic() + 15
+                ready = read_json("supervisor-ready.json")
+                if ready.get("pid") != os.getpid() or ready.get("state") != "paused":
+                    write_json("supervisor-ready.json", {
+                        "pid": os.getpid(), "worker_pid": None, "state": "paused",
+                        "ready_at": time.time(),
+                        "runtime_version": runtime_meta["version"],
+                        "runtime_commit": current[:12],
+                        "bootstrap_version": bootstrap_meta["version"],
+                        "bootstrap_commit": bootstrap_meta["commit"],
+                    })
+                services_were_paused = True
+                stop.wait(2)
+                continue
+
+            if services_were_paused:
+                transition = transition or "resumed"
+                services_were_paused = False
+
+            if transition == "resumed":
+                offline_published = False
+                next_offline_retry = 0
+                write_json("supervisor-ready.json", {
+                    "pid": os.getpid(), "worker_pid": None, "state": "starting",
+                    "ready_at": time.time(),
+                    "runtime_version": runtime_meta["version"],
+                    "runtime_commit": current[:12],
+                    "bootstrap_version": bootstrap_meta["version"],
+                    "bootstrap_commit": bootstrap_meta["commit"],
+                })
+            cleanup_pending, current_cleanup_generation = power.cleanup_state()
+            if cleanup_thread is not None and not cleanup_thread.is_alive():
+                outcome = cleanup_thread.cleanup_outcome
+                thread_generation = cleanup_thread_generation
+                cleanup_thread.join()
+                cleanup_thread = None
+                cleanup_thread_generation = None
+                if (thread_generation is not None
+                        and thread_generation != current_cleanup_generation):
+                    next_cleanup_sweep = time.monotonic()
+                    next_cleanup_retry = 0
+                elif outcome.get("success"):
+                    completed_at = outcome.get("completed_at") or time.time()
+                    write_json("log-cleanup-schedule.json", {"last_sweep_at": completed_at})
+                    next_cleanup_sweep = next_log_cleanup_deadline(completed_at)
+                    next_cleanup_retry = 0
+                elif outcome.get("cancelled"):
+                    next_cleanup_retry = 0
+                else:
+                    next_cleanup_retry = time.monotonic() + LOG_CLEANUP_RETRY_SECONDS
+            if (cleanup_thread is None and log_cleanup_due(
+                    cleanup_pending, time.monotonic(), next_cleanup_sweep, next_cleanup_retry)):
+                if power.client is None:
+                    next_cleanup_retry = time.monotonic() + 60
+                else:
+                    try:
+                        generation = current_cleanup_generation if cleanup_pending else None
+                        cleanup_thread = start_log_cleanup(power, generation)
+                        cleanup_thread_generation = cleanup_thread.cleanup_generation
+                    except Exception as error:
+                        logging.warning("Could not start log cleanup (%s)",
+                                        type(error).__name__)
+                        next_cleanup_retry = time.monotonic() + LOG_CLEANUP_RETRY_SECONDS
+
             if worker is None or worker.poll() is not None:
                 if worker is not None:
                     stop_worker(worker)
@@ -306,7 +800,7 @@ def main():
                     ready = read_json("supervisor-ready.json")
                     if ready.get("pid") != os.getpid() or ready.get("worker_pid") != worker.pid:
                         write_json("supervisor-ready.json", {
-                            "pid": os.getpid(), "worker_pid": worker.pid,
+                            "pid": os.getpid(), "worker_pid": worker.pid, "state": "active",
                             "worker_cycle": health.get("cycles"),
                             "worker_cycle_at": health.get("last_cycle_at"),
                             "ready_at": time.time(),
@@ -328,7 +822,24 @@ def main():
                     return 1
 
             marker = RUNTIME / "update-request"
-            requested = marker.exists()
+            service_config_now = service_config()
+            checker_updates_enabled = service_config_now["modules"]["checker_updates"]
+            checker_update_cadence = service_config_now["cadences"]["checker_updates"]
+            if checker_update_cadence != last_update_cadence:
+                last_update_cadence = checker_update_cadence
+                due_at = max(
+                    last_checker_update + checker_update_cadence if last_checker_update is not None else 0,
+                    checker_rate_limit_until,
+                )
+                next_update = time.monotonic() + max(0, due_at - time.time())
+            if checker_updates_enabled and not last_checker_updates_enabled:
+                due_at = max(
+                    last_checker_update + checker_update_cadence if last_checker_update is not None else 0,
+                    checker_rate_limit_until,
+                )
+                next_update = time.monotonic() + max(0, due_at - time.time())
+            last_checker_updates_enabled = checker_updates_enabled
+            requested = marker.exists() and checker_updates_enabled
             request_info = read_json("update-request") if requested else {}
             handoff_token = os.environ.get("CHECKER_BOOTSTRAP_HANDOFF_TOKEN")
             handoff_pending = bool(
@@ -337,22 +848,45 @@ def main():
             restart_pending = read_json("restart-confirmation.json")
             handoff_pending = handoff_pending or restart_pending.get("candidate") == str(ROOT)
             if handoff_pending:
-                next_update = time.monotonic() + 3600
+                next_update = time.monotonic() + checker_update_cadence
             if (requested and not handoff_pending and stable_since is not None
                     and time.monotonic() - stable_since >= WORKER_STABLE_SECONDS):
                 marker.unlink(missing_ok=True)
-            if (stable_since is not None
+            if (checker_updates_enabled and stable_since is not None
                     and time.monotonic() - stable_since >= WORKER_STABLE_SECONDS
                     and not handoff_pending
                     and (requested or time.monotonic() >= next_update)):
-                next_update = time.monotonic() + 3600
+                last_checker_update = time.time()
+                next_update = time.monotonic() + checker_update_cadence
+                write_json("checker-update-schedule.json", {
+                    "last_attempt_at": last_checker_update,
+                    "rate_limit_until": checker_rate_limit_until,
+                    "interval_seconds": checker_update_cadence,
+                })
                 try:
                     trigger = "remote_request" if requested else "hourly"
                     request_id = request_info.get("request_id") if requested else None
                     result = stage_update(current, trigger=trigger, request_id=request_id)
+                    checker_rate_limit_until = 0
+                    write_json("checker-update-schedule.json", {
+                        "last_attempt_at": last_checker_update,
+                        "rate_limit_until": checker_rate_limit_until,
+                        "interval_seconds": checker_update_cadence,
+                    })
                     if result:
                         return BOOTSTRAP_UPDATE_EXIT if result["mode"] == "bootstrap" else RUNTIME_UPDATE_EXIT
                 except Exception as error:
+                    delay = 0
+                    if isinstance(error, HTTPError):
+                        from app_versions import github_retry_delay
+                        delay = github_retry_delay(error)
+                    checker_rate_limit_until = time.time() + delay if delay else 0
+                    next_update = time.monotonic() + max(checker_update_cadence, delay)
+                    write_json("checker-update-schedule.json", {
+                        "last_attempt_at": last_checker_update,
+                        "rate_limit_until": checker_rate_limit_until,
+                        "interval_seconds": checker_update_cadence,
+                    })
                     progress(
                         "failed",
                         reason=str(error) if isinstance(error, ValueError) else type(error).__name__,

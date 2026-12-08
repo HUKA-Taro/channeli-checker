@@ -5,6 +5,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import runtime_supervisor as supervisor
+import runtime_control as control
 
 
 class WorkerWatchdogTests(unittest.TestCase):
@@ -42,8 +43,19 @@ class WorkerWatchdogTests(unittest.TestCase):
                             'last_cycle_at': first + (30 if advanced else 0)}
                 return {}
 
+            class ActivePowerController:
+                mode = 'active'
+                config_sync_pending = False
+                client = None
+                cleanup_pending = False
+                cleanup_generation = 0
+                def __init__(self, *_args): pass
+                def poll(self, **_kwargs): return {'transition': None}
+                def cleanup_state(self): return self.cleanup_pending, self.cleanup_generation
+
             with (
                 patch.object(supervisor, 'RUNTIME', runtime),
+                patch.object(control, 'RUNTIME', runtime),
                 patch.object(supervisor, 'configure_logging'),
                 patch.object(supervisor.signal, 'signal'),
                 patch.object(supervisor.threading, 'Event', Event),
@@ -54,6 +66,7 @@ class WorkerWatchdogTests(unittest.TestCase):
                 patch.object(supervisor, 'git', return_value='commit'),
                 patch.object(supervisor, 'release_metadata', return_value={'version': 'v1.1.7', 'commit': 'commit'}),
                 patch.object(supervisor, 'bootstrap_metadata', return_value={'version': 'v1.1.7', 'commit': 'commit'}),
+                patch.object(supervisor, 'PowerController', ActivePowerController),
                 patch.object(supervisor, 'read_json', side_effect=read_state),
                 patch.object(supervisor, 'write_json'),
                 patch.object(supervisor, 'stage_update', return_value=None),

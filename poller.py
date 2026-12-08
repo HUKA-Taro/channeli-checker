@@ -165,9 +165,11 @@ def retry_delay(response, count):
     return min(MAX_BACKOFF, 5 * (2 ** min(count, 6)))
 
 
-def poll_feeds(blob):
+def poll_feeds(blob, *, baseline_feeds=()):
     state = load_state(blob)
     active_feeds = feeds()
+    baseline_feeds = set(baseline_feeds or ())
+    baselined = set()
     state["feeds"] = {
         name: saved for name, saved in state["feeds"].items() if name in active_feeds
     }
@@ -176,6 +178,7 @@ def poll_feeds(blob):
     for name, feed in active_feeds.items():
         if not enabled(name):
             continue
+        force_baseline = name in baseline_feeds
         saved = state["feeds"].get(name, {})
         url_changed = saved.get("url") not in (None, feed["url"])
         started = time.monotonic()
@@ -186,13 +189,13 @@ def poll_feeds(blob):
         retry_pending = isinstance(retry_value, str) and retry_until > datetime.min.replace(tzinfo=timezone.utc)
         if retry_until > current_time:
             continue
-        if not url_changed and not retry_pending:
+        if not force_baseline and not url_changed and not retry_pending:
             last_success = parse_time(saved.get("checked_at"))
             if (saved.get("checked_at") and
                     current_time < last_success + timedelta(seconds=feed_interval(name))):
                 continue
         headers = {"User-Agent": "ChanneliNoticeResultChecker/1.0"}
-        if saved.get("etag") and not url_changed:
+        if saved.get("etag") and not url_changed and not force_baseline:
             headers["If-None-Match"] = saved["etag"]
         try:
             metric(name, "poll_attempts")
@@ -201,6 +204,8 @@ def poll_feeds(blob):
             metric(name, "request_seconds", elapsed, last_request_ms=round(elapsed * 1000))
             logging.info("Feed %s HTTP %s in %.2fs", name, response.status_code, elapsed)
             if response.status_code == 304:
+                if force_baseline:
+                    raise ValueError("Received 304 while refreshing a startup baseline")
                 if url_changed or "records" not in saved:
                     raise ValueError("Received 304 without a snapshot for the requested feed URL")
                 metric(name, "poll_successes", last_success=now().isoformat())
@@ -221,11 +226,9 @@ def poll_feeds(blob):
             response.raise_for_status()
             payload = response.json()
             metric(name, "poll_successes", last_success=now().isoformat())
-            old = saved.get("records", {})
+            old = {} if force_baseline or url_changed else saved.get("records", {})
             last_push = saved.get("last_push_accepted")
-            quiet_baseline = first_run or url_changed or "records" not in saved
-            if url_changed:
-                old = {}
+            quiet_baseline = force_baseline or first_run or url_changed or "records" not in saved
             if feed["kind"] == "notice":
                 records, changes = notices_diff(old, payload)
                 if changes and not quiet_baseline:
@@ -256,7 +259,12 @@ def poll_feeds(blob):
                     push_pending = False
                     last_push = now().isoformat()
             if quiet_baseline:
-                logging.info("Feed %s established baseline with %s records", name, len(records))
+                logging.info(
+                    "Feed %s established a quiet %s baseline with %s records",
+                    name, "startup" if force_baseline else "initial", len(records),
+                )
+            if force_baseline:
+                baselined.add(name)
             state["feeds"][name] = {
                 "records": records, "etag": response.headers.get("ETag"), "url": feed["url"],
                 "retry_count": 0, "checked_at": now().isoformat(),
@@ -281,3 +289,4 @@ def poll_feeds(blob):
             logging.exception("Could not process feed %s; backing off %ss and retaining prior snapshot", name, delay)
 
     blob.upload_blob(json.dumps(state, separators=(",", ":")), overwrite=True)
+    return baselined

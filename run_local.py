@@ -60,10 +60,12 @@ def poll_worker(snapshot, worker_stop):
     seen = set()
     completed_cycles = 0
     failures = 0
+    baseline_pending = set(feeds())
     while not worker_stop.is_set():
         started = time.monotonic()
         try:
-            poll_feeds(snapshot)
+            completed_baselines = poll_feeds(snapshot, baseline_feeds=baseline_pending)
+            baseline_pending.difference_update(completed_baselines or ())
             current_state = json.loads(snapshot.data or b'{"feeds":{}}')
             feed_states = current_state.get("feeds", {})
             feed_health = {

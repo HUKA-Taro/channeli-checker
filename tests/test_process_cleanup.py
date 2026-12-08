@@ -11,6 +11,7 @@ import unittest
 from unittest.mock import Mock, patch, call
 
 from tests.test_runtime import load_bootstrap
+import runtime_control
 import runtime_supervisor
 
 
@@ -28,6 +29,7 @@ class ProcessCleanupTests(unittest.TestCase):
         stop = SimpleNamespace(is_set=lambda: False, wait=lambda _: False)
         with tempfile.TemporaryDirectory() as directory, \
                 patch.object(runtime_supervisor, "RUNTIME", Path(directory)), \
+                patch.object(runtime_control, "RUNTIME", Path(directory)), \
                 patch.object(runtime_supervisor, "bootstrap_alive", side_effect=[True, True, False]), \
                 patch.object(runtime_supervisor, "configure_logging"), \
                 patch.object(runtime_supervisor.signal, "signal"), \

@@ -126,6 +126,53 @@ class UpdateHealthTests(unittest.TestCase):
         config["feed_intervals"]["internship_company"] = 600
         self.assertTrue(self.bootstrap.enabled_feeds_healthy(health, config, now=1000))
 
+    def test_heartbeat_freshness_expands_with_configured_heartbeat_cadence(self):
+        self.assertEqual(self.bootstrap.heartbeat_freshness_seconds({}), 90)
+        self.assertEqual(self.bootstrap.heartbeat_freshness_seconds({
+            "cadences": {"heartbeat": 3600},
+        }), 10800)
+
+    def test_bootstrap_startup_deadline_reads_feed_intervals_from_sidecar(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            with patch.object(self.bootstrap, "RUNTIME", root):
+                self.bootstrap.write_json("settings.json", {"interval": 5, "feeds": {}})
+                self.bootstrap.write_json("feed-intervals.json", {
+                    "schema_version": 1,
+                    "feed_intervals": {"notices": 1800},
+                })
+                config = self.bootstrap.read_settings_config()
+        self.assertEqual(config["feed_intervals"], {"notices": 1800})
+        self.assertEqual(self.bootstrap.max_enabled_feed_interval(config), 1800)
+
+    def test_installed_bootstrap_reads_disabled_heartbeat_without_runtime_control_import(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            with patch.object(self.bootstrap, "RUNTIME", root), \
+                    patch.dict("sys.modules", {"runtime_control": None}):
+                self.bootstrap.write_json("service-config.json", {
+                    "modules": {"heartbeat": False},
+                })
+                self.assertFalse(self.bootstrap._heartbeat_confirmation_required())
+                self.bootstrap.write_json("service-config.json", {})
+                self.assertTrue(self.bootstrap._heartbeat_confirmation_required())
+
+    def test_fixed_bootstrap_uses_actual_feed_schedule_from_sidecar(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            with patch.object(self.bootstrap, "RUNTIME", root):
+                self.bootstrap.write_json("settings.json", {
+                    "interval": 60, "feeds": {}, "feed_intervals_sidecar": True,
+                })
+                self.bootstrap.write_json("feed-intervals.json", {
+                    "schema_version": 1, "default_interval": 5,
+                    "feed_intervals": {"notices": 1800},
+                })
+                effective = self.bootstrap.read_settings_config()
+        self.assertEqual(effective["interval"], 5)
+        self.assertEqual(effective["feed_intervals"]["notices"], 1800)
+        self.assertEqual(self.bootstrap.max_enabled_feed_interval(effective), 1800)
+
     def test_update_timeout_uses_slowest_enabled_feed_and_scheduler_uses_fastest(self):
         config = {
             "interval": 5,
@@ -146,6 +193,65 @@ class UpdateHealthTests(unittest.TestCase):
             process, status = SimpleNamespace(pid=2), {"pid": 2, "worker_pid": 3}
             self.assertTrue(self.bootstrap.ready_for(process, status)[0])
             self.assertFalse(self.bootstrap.ready_for(process, status, require_feeds=True)[0])
+
+    def test_paused_supervisor_suspends_installed_restart_deadline(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "runtime_supervisor.py").write_text("# controlled supervisor\n")
+            clock = [0.0]
+            waits = [0]
+            process = SimpleNamespace(
+                pid=2, returncode=1,
+                poll=Mock(side_effect=[None, None, None, None, 1]),
+            )
+
+            def launch(*_args, **_kwargs):
+                self.bootstrap.write_json("supervisor-ready.json", {
+                    "pid": 2, "worker_pid": None, "state": "paused",
+                })
+                return process
+
+            def wait(_seconds):
+                index = waits[0]
+                waits[0] += 1
+                if index < 2:
+                    clock[0] += 1200
+                elif index == 2:
+                    clock[0] += 1
+                    self.bootstrap.write_json("supervisor-ready.json", {
+                        "pid": 2, "worker_pid": 3, "state": "active",
+                    })
+                    self.bootstrap.write_json("worker-health.json", {
+                        "pid": 3, "cycles": 1, "last_cycle_at": 1000,
+                    })
+                else:
+                    clock[0] += 60
+                    self.bootstrap.write_json("worker-health.json", {
+                        "pid": 3, "cycles": 2, "last_cycle_at": 1060,
+                    })
+                return False
+
+            stop = SimpleNamespace(is_set=lambda: False, wait=wait)
+            with (patch.object(self.bootstrap, "RUNTIME", root),
+                  patch.object(self.bootstrap, "allowed_release", return_value=root),
+                  patch.object(self.bootstrap.subprocess, "Popen", side_effect=launch),
+                  patch.object(self.bootstrap, "stop_process") as stop_process,
+                  patch.object(self.bootstrap, "confirm_installed_restart"),
+                  patch.object(self.bootstrap, "STOP", stop),
+                  patch.object(self.bootstrap.time, "time", side_effect=lambda: 1000 + clock[0]),
+                  patch.object(self.bootstrap.time, "monotonic", side_effect=lambda: clock[0])):
+                self.bootstrap.write_json("restart-confirmation.json", {"candidate": str(root)})
+                return_code, confirmed = self.bootstrap.run_supervisor(root / "key", root)
+            self.assertEqual(return_code, 1)
+            self.assertTrue(confirmed)
+            self.assertEqual(process.poll.call_count, 5)
+            stop_process.assert_called_once_with(process)
+
+    def test_intentional_paused_supervisor_is_ready_only_for_normal_startup(self):
+        process = SimpleNamespace(pid=2)
+        status = {"pid": 2, "worker_pid": None, "state": "paused"}
+        self.assertEqual(self.bootstrap.ready_for(process, status), (True, (2, None)))
+        self.assertEqual(self.bootstrap.ready_for(process, status, require_feeds=True), (False, None))
 
     def test_inherited_successes_cannot_validate_a_new_worker(self):
         self.health["started_at"] = 995

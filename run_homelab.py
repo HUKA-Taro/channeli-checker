@@ -56,6 +56,18 @@ def read_json(name, default=None):
         return {} if default is None else default
     return data
 
+
+def read_settings_config():
+    """Read shared settings and optional per-feed sidecar without new imports."""
+    config = read_json("settings.json")
+    sidecar = read_json("feed-intervals.json")
+    if (sidecar.get("schema_version") == 1
+            and isinstance(sidecar.get("feed_intervals"), dict)):
+        if config.get("feed_intervals_sidecar") is True:
+            config["interval"] = sidecar.get("default_interval", config.get("interval", 5))
+        config["feed_intervals"] = sidecar["feed_intervals"]
+    return config
+
 def write_json(name, value):
     RUNTIME.mkdir(mode=0o700, parents=True, exist_ok=True)
     target = RUNTIME / name
@@ -250,14 +262,26 @@ def worker_scheduler_interval(config):
     return min(values, default=interval)
 
 
+def heartbeat_freshness_seconds(config=None):
+    config = config if isinstance(config, dict) else read_json("service-config.json")
+    cadences = config.get("cadences", {}) if isinstance(config, dict) else {}
+    seconds = cadences.get("heartbeat", 30) if isinstance(cadences, dict) else 30
+    seconds = seconds if type(seconds) is int and 15 <= seconds <= 3600 else 30
+    return max(90, seconds * 3)
+
+
 def ready_for(process, status, require_feeds=False):
     if status.get("pid") != process.pid:
         return False, None
+    if status.get("state") == "paused":
+        if require_feeds:
+            return False, None
+        return True, (process.pid, None)
     worker_pid = status.get("worker_pid")
     health = read_json("worker-health.json")
     if (not isinstance(worker_pid, int) or health.get("pid") != worker_pid
             or not isinstance(health.get("cycles"), int) or health["cycles"] < 1
-            or (require_feeds and not enabled_feeds_healthy(health, read_json("settings.json")))):
+            or (require_feeds and not enabled_feeds_healthy(health, read_settings_config()))):
         return False, None
     return True, (process.pid, worker_pid)
 
@@ -266,21 +290,27 @@ def confirm_installed_restart(release, status):
     if (not pending or ROOT != SOURCE_ROOT
             or pending.get("candidate") != str(release)):
         return
+    if status.get("state") == "paused":
+        return
     heartbeat = read_json("firestore-heartbeat.json")
     worker = read_json("worker-health.json")
     cycles = worker.get("cycles")
     at = heartbeat.get("at")
     checked = worker.get("last_cycle_at")
-    settings_config = read_json("settings.json")
+    settings_config = read_settings_config()
     cycle_interval = worker_scheduler_interval(settings_config)
+    heartbeat_required = _heartbeat_confirmation_required()
+    heartbeat_healthy = (not heartbeat_required or (
+        heartbeat.get("pid") == status.get("worker_pid")
+        and type(at) in (int, float) and math.isfinite(at)
+        and 0 <= time.time() - at <= heartbeat_freshness_seconds()
+    ))
     if (not isinstance(status.get("worker_pid"), int)
             or worker.get("pid") != status.get("worker_pid") or type(cycles) is not int
             or type(checked) not in (int, float) or not math.isfinite(checked)
             or not 0 <= time.time() - checked <= max(300, cycle_interval + 120)
-            or heartbeat.get("pid") != status.get("worker_pid")
-            or type(at) not in (int, float) or not math.isfinite(at)
-            or not 0 <= time.time() - at <= 90
-            or not enabled_feeds_healthy(worker, read_json("settings.json"))):
+            or not heartbeat_healthy
+            or not enabled_feeds_healthy(worker, read_settings_config())):
         if "observation_started" in pending:
             for key in ("observation_started", "observed_worker_pid", "first_cycle", "last_observed_cycle"):
                 pending.pop(key, None)
@@ -307,6 +337,13 @@ def confirm_installed_restart(release, status):
     })
     (RUNTIME / "restart-confirmation.json").unlink(missing_ok=True)
     logging.info("Installed bootstrap restart confirmed: %s", pending.get("version"))
+
+
+def _heartbeat_confirmation_required():
+    """Read the setting with the fixed launcher's stdlib reader for old checkouts."""
+    config = read_json("service-config.json")
+    modules = config.get("modules", {})
+    return not (isinstance(modules, dict) and modules.get("heartbeat") is False)
 
 
 def recover_installed_restart(reason):
@@ -354,7 +391,7 @@ def run_supervisor(key_path, release, on_ready=None, handoff_token=None):
         cwd=release, env=runtime_environment(handoff_token), start_new_session=True,
     )
     started = time.monotonic()
-    settings_config = read_json("settings.json")
+    settings_config = read_settings_config()
     configured_interval = max_enabled_feed_interval(settings_config)
     # A failed first feed cycle can delay the first success by one full interval;
     # the new worker then needs another interval to prove it advances.
@@ -367,9 +404,21 @@ def run_supervisor(key_path, release, on_ready=None, handoff_token=None):
     validating_runtime = read_json("runtime-validation.json").get("candidate") == str(release)
     require_feeds = on_ready is not None or validating_runtime
     startup_timeout = confirmation_timeout if require_feeds else STARTUP_TIMEOUT_SECONDS
+    paused_since = None
+    paused_total = 0
     try:
         while not STOP.is_set() and process.poll() is None:
             status = read_json("supervisor-ready.json")
+            current_time = time.monotonic()
+            if status.get("state") == "paused":
+                if paused_since is None:
+                    paused_since = current_time
+            elif paused_since is not None:
+                paused_total += current_time - paused_since
+                paused_since = None
+            active_elapsed = current_time - started - paused_total
+            if paused_since is not None:
+                active_elapsed -= current_time - paused_since
             is_ready, key = ready_for(process, status, require_feeds=require_feeds)
             if is_ready:
                 health = read_json("worker-health.json")
@@ -397,13 +446,13 @@ def run_supervisor(key_path, release, on_ready=None, handoff_token=None):
                 stable_since = None
                 observed_cycles = None
             confirm_installed_restart(release, status if is_ready else {})
-            if not confirmed and time.monotonic() - started > startup_timeout:
+            if not confirmed and active_elapsed > startup_timeout:
                 logging.error("Runtime did not complete startup within %ss", startup_timeout)
                 stop_process(process)
                 break
             pending_restart = read_json("restart-confirmation.json")
             if (ROOT == SOURCE_ROOT and pending_restart.get("candidate") == str(release)
-                    and time.monotonic() - started > confirmation_timeout):
+                    and active_elapsed > confirmation_timeout):
                 logging.error("Installed restart failed its heartbeat confirmation deadline")
                 stop_process(process)
                 break
@@ -683,7 +732,7 @@ def main():
     if ROOT == SOURCE_ROOT and pending_restart:
         for key in ("observation_started", "observed_worker_pid", "first_cycle", "last_observed_cycle"):
             pending_restart.pop(key, None)
-        configured_interval = max_enabled_feed_interval(read_json("settings.json"))
+        configured_interval = max_enabled_feed_interval(read_settings_config())
         pending_restart.update(validation_started_at=time.time(),
                                deadline=time.time() + max(STARTUP_TIMEOUT_SECONDS, 2 * configured_interval + 600))
         write_json("restart-confirmation.json", pending_restart)

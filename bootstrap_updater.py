@@ -11,7 +11,10 @@ import subprocess
 import sys
 import time
 from uuid import uuid4
-from run_homelab import enabled_feeds_healthy, max_enabled_feed_interval
+from run_homelab import (
+    enabled_feeds_healthy, heartbeat_freshness_seconds, max_enabled_feed_interval,
+)
+from runtime_control import service_module_enabled
 
 RUNTIME = Path(os.environ.get("CHECKER_RUNTIME_DIR", "")).resolve()
 SOURCE_ROOT = Path(os.environ.get("CHECKER_SOURCE_ROOT", "")).resolve()
@@ -20,8 +23,30 @@ STARTUP_TIMEOUT_SECONDS = 900
 POST_READY_STABILITY_SECONDS = 30
 
 
+class ActiveDeadline:
+    """Count candidate startup time only while its supervisor is not paused."""
+
+    def __init__(self, timeout, started):
+        self.timeout = timeout
+        self.started = started
+        self.paused_at = None
+        self.paused_total = 0
+
+    def expired(self, now, paused):
+        if paused:
+            if self.paused_at is None:
+                self.paused_at = now
+        elif self.paused_at is not None:
+            self.paused_total += now - self.paused_at
+            self.paused_at = None
+        elapsed = now - self.started - self.paused_total
+        if self.paused_at is not None:
+            elapsed -= now - self.paused_at
+        return elapsed >= self.timeout
+
+
 def polling_interval():
-    return max_enabled_feed_interval(read_json("settings.json"))
+    return max_enabled_feed_interval(read_settings_config())
 
 
 class CandidateObservation:
@@ -58,6 +83,17 @@ def read_json(name):
     except (OSError, ValueError):
         return {}
     return data if isinstance(data, dict) else {}
+
+
+def read_settings_config():
+    config = read_json("settings.json")
+    sidecar = read_json("feed-intervals.json")
+    if (sidecar.get("schema_version") == 1
+            and isinstance(sidecar.get("feed_intervals"), dict)):
+        if config.get("feed_intervals_sidecar") is True:
+            config["interval"] = sidecar.get("default_interval", config.get("interval", 5))
+        config["feed_intervals"] = sidecar["feed_intervals"]
+    return config
 
 
 def write_json(name, value):
@@ -208,7 +244,10 @@ def candidate_is_healthy(process, token, candidate):
     now = time.time()
     checked, heartbeat_at = worker.get("last_cycle_at"), heartbeat.get("at")
     fresh_worker = type(checked) in (int, float) and 0 <= now - checked <= max(300, polling_interval() + 120)
-    fresh_heartbeat = type(heartbeat_at) in (int, float) and 0 <= now - heartbeat_at <= 90
+    heartbeat_required = service_module_enabled("heartbeat")
+    fresh_heartbeat = (not heartbeat_required or (type(heartbeat_at) in (int, float)
+                       and 0 <= now - heartbeat_at <= heartbeat_freshness_seconds())
+                       )
     return bool(
         ready.get("token") == token
         and ready.get("pid") == process.pid
@@ -221,8 +260,8 @@ def candidate_is_healthy(process, token, candidate):
         and isinstance(worker.get("cycles"), int)
         and worker["cycles"] >= 1
         and fresh_worker and fresh_heartbeat
-        and heartbeat.get("pid") == worker.get("pid")
-        and enabled_feeds_healthy(worker, read_json("settings.json"), now)
+        and (not heartbeat_required or heartbeat.get("pid") == worker.get("pid"))
+        and enabled_feeds_healthy(worker, read_settings_config(), now)
     )
 
 
@@ -356,9 +395,15 @@ def main():
         })
         # One interval may recover a failed first poll; another proves ongoing
         # progress after the first successful cycle.
-        deadline = time.monotonic() + max(STARTUP_TIMEOUT_SECONDS, 2 * polling_interval() + 600)
+        startup_timeout = max(STARTUP_TIMEOUT_SECONDS, 2 * polling_interval() + 600)
+        startup_deadline = ActiveDeadline(startup_timeout, time.monotonic())
         observation = CandidateObservation()
-        while not STOP and time.monotonic() < deadline:
+        deadline_reached = False
+        while not STOP:
+            paused = read_json("supervisor-ready.json").get("state") == "paused"
+            if startup_deadline.expired(time.monotonic(), paused):
+                deadline_reached = True
+                break
             if candidate_process.poll() is not None:
                 failure_reason = f"Candidate bootstrap exited with code {candidate_process.returncode}"
                 error_code = "CANDIDATE_EXITED"
@@ -377,11 +422,11 @@ def main():
                 commit_bootstrap_handoff(candidate, pending, previous_runtime, previous_bootstrap)
                 logging.info("Bootstrap handoff committed to %s; awaiting Docker restart", candidate)
                 return 0
-            time.sleep(1)
+            time.sleep(2 if paused else 1)
         if STOP:
             failure_reason = "Bootstrap handoff was interrupted"
             error_code = "UPDATE_INTERRUPTED"
-        elif time.monotonic() >= deadline:
+        elif deadline_reached:
             failure_reason = "Candidate did not complete its healthy observation window before the startup deadline"
     except Exception as error:
         if error_code != "INSTALLED_STARTUP_FAILED":

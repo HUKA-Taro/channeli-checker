@@ -86,8 +86,10 @@ class ControlOverviewTests(unittest.TestCase):
         self.assertNotEqual(self.publish(previous), previous)
 
     def test_overview_failure_does_not_stop_heartbeats_or_command_handling(self):
+        clock = [0]
         stop = Mock()
         stop.is_set.side_effect = [False, False, True]
+        stop.wait.side_effect = lambda seconds: clock.__setitem__(0, clock[0] + 31)
         mailbox = Mock()
         mailbox.get.return_value.to_dict.return_value = {}
         self.client.document.return_value.set.side_effect = PermissionDenied("denied")
@@ -95,7 +97,7 @@ class ControlOverviewTests(unittest.TestCase):
               patch.object(checker_status, "publish_heartbeat", return_value=True) as heartbeat,
               patch.object(checker_status, "respond_to_update") as update,
               patch.object(checker_status, "publish_update_progress"),
-              patch.object(checker_status.time, "monotonic", side_effect=[0, 0, 31, 31]),
+              patch.object(checker_status.time, "monotonic", side_effect=lambda: clock[0]),
               patch.object(runtime_control, "read_json", side_effect=lambda name: self.files.get(name, {})),
               patch.object(runtime_control, "write_json")):
             checker_status.respond(None, "checker-status", SimpleNamespace(data=None), stop, ("old", "old"))

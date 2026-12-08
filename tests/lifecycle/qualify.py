@@ -350,6 +350,51 @@ class ReleaseQualification(unittest.TestCase):
             self.read("update-status.json").get("at") != previous_at
         ), timeout=180)
 
+    def test_feed_interval_sidecar_survives_runtime_rollback_and_retry(self):
+        expected = {
+            "notices": 60,
+            "placement_company": 30,
+            "internship_company": 15,
+        }
+        (self.state / "settings.json").write_text(json.dumps({
+            "interval": max(expected.values()),
+            "feeds": {feed: True for feed in FEEDS},
+            "feed_intervals": expected,
+            "feed_intervals_sidecar": True,
+        }))
+        sidecar_path = self.state / "feed-intervals.json"
+        sidecar_path.write_text(json.dumps({
+            "schema_version": 1, "default_interval": 5,
+            "feed_intervals": expected,
+        }))
+
+        def missing_import(path):
+            with (path / "poller.py").open("a") as stream:
+                stream.write("\nimport checker_rollback_test_missing_import\n")
+
+        failed_tag = self.candidate(mutate=missing_import)
+        self.update()
+        failed_path = str(self.state / "releases" / git(self.origin, "rev-parse", failed_tag))
+        self.wait("failed candidate rolls back to the published baseline", lambda: (
+            self.read("runtime.json").get("runtime_version") == self.baseline and self.healthy()
+        ), timeout=900)
+        self.assertEqual(json.loads(sidecar_path.read_text())["feed_intervals"], expected)
+        self.assertEqual(self.read("settings.json")["interval"], max(expected.values()))
+        self.assertEqual(self.read("rejected-release.json").get("path"), failed_path)
+
+        # A v1.1.11 settings/defaults write cannot delete v1.2-only overrides.
+        self.command("settings", "settings", interval=5,
+                     feeds={feed: True for feed in FEEDS})
+        self.assertNotIn("feed_intervals_sidecar", self.read("settings.json"))
+        self.assertEqual(json.loads(sidecar_path.read_text())["feed_intervals"], expected)
+
+        retry_tag = self.candidate()
+        self.update()
+        self.wait("re-upgraded runtime reloads the preserved sidecar", lambda: (
+            self.read("runtime.json").get("runtime_version") == retry_tag and self.healthy()
+            and self.read("settings.json").get("feed_intervals") == expected
+        ), timeout=900)
+
     def test_upgrade_features_recovery_and_installed_restart(self):
         self.assertEqual(self.services.pushes, [], "Startup must baseline without alerts")
         runtime_tag = self.candidate()

@@ -103,6 +103,57 @@ class PollerContractTests(unittest.TestCase):
         self.assertCountEqual(requested, [definitions["placement_company"]["url"],
                                          definitions["internship_company"]["url"]])
 
+    def test_process_start_rebaselines_existing_feed_without_alert_or_etag(self):
+        feed = poller.feeds()["notices"]
+        current = datetime(2026, 12, 7, tzinfo=timezone.utc)
+        previous = {
+            "url": feed["url"], "checked_at": current.isoformat(), "etag": '"old"',
+            "records": {"1": {"hash": "old-hash"}},
+            "last_push_accepted": "2026-12-06T00:00:00+00:00",
+        }
+        blob = Snapshot()
+        blob.upload_blob(json.dumps({"feeds": {"notices": previous}}), overwrite=True)
+        response = self.response(self.payload(feed, revision=2))
+
+        with patch.object(poller, "now", return_value=current), \
+                patch.object(poller, "feeds", return_value={"notices": feed}), \
+                patch.object(poller.requests, "get", return_value=response) as get, \
+                patch.object(poller, "send_push") as send:
+            completed = poller.poll_feeds(blob, baseline_feeds={"notices"})
+
+        saved = json.loads(blob.data)["feeds"]["notices"]
+        expected_records, _ = poller.notices_diff({}, self.payload(feed, revision=2))
+        self.assertEqual(completed, {"notices"})
+        self.assertNotIn("If-None-Match", get.call_args.kwargs["headers"])
+        self.assertEqual(saved["records"], expected_records)
+        self.assertEqual(saved["last_push_accepted"], previous["last_push_accepted"])
+        send.assert_not_called()
+
+    def test_failed_startup_baseline_keeps_old_cache_and_retries_quietly(self):
+        feed = poller.feeds()["notices"]
+        current = datetime(2026, 12, 7, tzinfo=timezone.utc)
+        previous = {
+            "url": feed["url"], "checked_at": current.isoformat(), "etag": '"old"',
+            "records": {"1": {"hash": "old-hash"}},
+        }
+        blob = Snapshot()
+        blob.upload_blob(json.dumps({"feeds": {"notices": previous}}), overwrite=True)
+        clock = [current]
+        response = self.response(self.payload(feed, revision=2))
+        with patch.object(poller, "now", side_effect=lambda: clock[0]), \
+                patch.object(poller, "feeds", return_value={"notices": feed}), \
+                patch.object(poller.requests, "get", side_effect=[poller.requests.Timeout("offline"), response]) as get, \
+                patch.object(poller, "send_push") as send:
+            self.assertEqual(poller.poll_feeds(blob, baseline_feeds={"notices"}), set())
+            failed = json.loads(blob.data)["feeds"]["notices"]
+            self.assertEqual(failed["records"], previous["records"])
+            clock[0] = poller.parse_time(failed["retry_until"]) + timedelta(seconds=1)
+            self.assertEqual(poller.poll_feeds(blob, baseline_feeds={"notices"}), {"notices"})
+
+        self.assertEqual(get.call_count, 2)
+        self.assertNotIn("If-None-Match", get.call_args_list[1].kwargs["headers"])
+        send.assert_not_called()
+
     def test_expired_retry_overrides_feed_interval_but_bad_retry_state_does_not(self):
         feed = poller.feeds()["notices"]
         current = datetime(2026, 12, 7, tzinfo=timezone.utc)

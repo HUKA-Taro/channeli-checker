@@ -19,7 +19,12 @@ class HeartbeatTests(unittest.TestCase):
         client.document.return_value.get.return_value = snapshot
         config = {"interval": interval, "feeds": enabled or {},
                   "feed_intervals": feed_intervals or {}}
-        with patch("runtime_control.settings", return_value=config):
+        services = {"cadences": {"heartbeat": 30},
+                    "modules": {"heartbeat": True, "mailboxes": True,
+                                "app_versions": True, "checker_updates": True},
+                    "module_resume_at": {}}
+        with patch("runtime_control.settings", return_value=config), \
+                patch("runtime_control.service_config", return_value=services):
             checker_status.publish_heartbeat(client, "local", feeds)
         batch = client.batch.return_value
         batch.commit.assert_called_once()
@@ -59,6 +64,50 @@ class HeartbeatTests(unittest.TestCase):
         checked = datetime.now(timezone.utc) - timedelta(minutes=8)
         public, _ = self.publish({"notices": {"checked_at": checked.isoformat()}}, interval=600)
         self.assertTrue(public["notices"])
+
+    def test_slow_heartbeat_extends_host_ttl_without_making_stale_feeds_healthy(self):
+        now = datetime.now(timezone.utc)
+        client = MagicMock()
+        snapshot = SimpleNamespace(read_time=now, exists=True, update_time=now,
+                                   to_dict=lambda: {"hosts": {}})
+        client.document.return_value.get.return_value = snapshot
+        config = {"interval": 5, "feeds": {}, "feed_intervals": {}}
+        services = {"cadences": {"heartbeat": 3600},
+                    "modules": {"heartbeat": True, "mailboxes": True,
+                                "app_versions": True, "checker_updates": True},
+                    "module_resume_at": {}}
+        checked = now - timedelta(minutes=20)
+        with patch("runtime_control.settings", return_value=config), \
+                patch("runtime_control.service_config", return_value=services):
+            checker_status.publish_heartbeat(
+                client, "local", {"notices": {"checked_at": checked.isoformat()}},
+            )
+        roster = client.batch.return_value.update.call_args.args[1]["hosts"]
+        public = client.batch.return_value.set.call_args.args[1]
+        self.assertEqual(roster["local"]["expires_at"], now + timedelta(hours=3))
+        self.assertFalse(public["notices"])
+
+    def test_disabled_heartbeat_publishes_false_for_all_feed_flags(self):
+        now = datetime.now(timezone.utc)
+        client = MagicMock()
+        snapshot = SimpleNamespace(read_time=now, exists=True, update_time=now,
+                                   to_dict=lambda: {"hosts": {"other": {
+                                       "expires_at": now + timedelta(minutes=5),
+                                       "feeds": {"notices": True},
+                                   }}})
+        client.document.return_value.get.return_value = snapshot
+        config = {"interval": 5, "feeds": {}, "feed_intervals": {}}
+        services = {"cadences": {"heartbeat": 30},
+                    "modules": {"heartbeat": False, "mailboxes": True,
+                                "app_versions": True, "checker_updates": True},
+                    "module_resume_at": {}}
+        with patch("runtime_control.settings", return_value=config), \
+                patch("runtime_control.service_config", return_value=services):
+            checker_status.publish_heartbeat(client, "local", {}, force_offline=True, retire=True)
+        public = client.batch.return_value.set.call_args.args[1]
+        self.assertTrue(public["notices"])
+        hosts = client.batch.return_value.update.call_args.args[1]["hosts"]
+        self.assertNotIn("local", hosts)
 
     def test_disabled_stale_failed_and_future_feeds_are_unhealthy(self):
         now = datetime.now(timezone.utc)

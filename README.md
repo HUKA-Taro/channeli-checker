@@ -58,6 +58,7 @@ Keep the Firebase key outside the checkout. Do not commit it or copy it into the
 - The default interval is five seconds. Each feed can override it; enabled feeds are requested one after another when due, so slow responses can extend a cycle.
 - Each request has a ten-second timeout. Failed feeds retry with increasing delays capped at 30 seconds; other feeds continue independently.
 - A failed request preserves the last good snapshot. When access returns, the checker compares the feed with that snapshot.
+- Each new checker process quietly refreshes a baseline for enabled feeds before sending change alerts. Changes accumulated while it was stopped are absorbed into that baseline. If the first request fails, the old snapshot is kept and the quiet baseline is retried after backoff.
 - Five seconds is a poll target, not a guarantee of push delivery time. Feed response time, network access, retry delays, FCM, Android notification permission, and app notification preferences all affect delivery.
 
 The three feeds are independently configurable. All are enabled by default, and each uses the shared default interval of five seconds unless it has its own override. You can set Noticeboard, Placement, and Internship to different intervals from 1 to 1800 seconds to reduce requests to Channel i. Overrides persist on the Home Lab; changing the default affects feeds without an override. Remote settings and the Admin Tools GUI support per-feed overrides. A blank per-feed value means “use the default.” The poller wakes at the shortest enabled interval and requests each feed only when its own interval is due.
@@ -101,9 +102,9 @@ These controls let your laptop send commands to a running **managed Home Lab** w
 1. `checker_status.py` uses your private laptop service-account key to write a request to Firestore.
 2. The Home Lab checks its named mailboxes about every 15 seconds. Only the managed Home Lab processes control requests; a Windows tray checker or `run_local.py` does not take them.
 3. The Home Lab runs the requested action and writes the reply into that mailbox document.
-4. Your laptop waits for the matching `request_id`, prints the reply, and leaves the latest request/reply visible in the named mailbox. The ID is a field used for every request, not a random document name. Log downloads use numbered temporary Firestore chunks; the data is cleared after download or after one day.
+4. Your laptop waits for the matching `request_id`, prints the reply, and leaves the latest request/reply visible in the named mailbox. The ID is a field used for every request, not a random document name. Per-feed intervals are also stored in the local `feed-intervals.json` sidecar so an older runtime rewriting `settings.json` cannot erase them. The shared settings mirror uses the slowest configured interval so older bootstraps do not assume a faster feed schedule. Log downloads use numbered temporary Firestore chunks; downloads clear their chunks. Expired exports are eligible for cleanup after one day. The supervisor checks for them hourly while active, never while master-paused; a force-resume also runs a catch-up sweep.
 
-The command wait can last up to 180 seconds. If there is no reply, the Home Lab may be stopped, still running an older version without that command, or unable to access Firestore; it does not mean the request succeeded.
+Status/settings/stats/log requests wait for the active mailbox cadence plus 30 seconds (up to 3,630 seconds at the maximum 60-minute cadence). Power, module and cadence changes return after being queued; use `power status` or the cadence/module listing to see whether they have been applied. Older Home Lab runtimes ignore unknown per-feed interval fields; the client reports an error if the reply does not confirm the requested override. If a request gets no reply, the Home Lab may be stopped, still running an older version without that command, or unable to access Firestore; it does not mean the request succeeded.
 
 ### Before using the commands
 
@@ -130,18 +131,24 @@ The reply shows the runtime release and commit, bootstrap release and commit, re
 & $python .\checker_status.py --key $key --update
 ```
 
-This queues an immediate GitHub release check. It does not force-install a release or prove that an update finished. Query `--version` again afterward to see the update state, current versions, or a failure/rollback reason. Otherwise, the supervisor checks for releases hourly.
+This queues an immediate GitHub release check. It does not force-install a release or prove that an update finished. Query `--version` again afterward to see the update state, current versions, or a failure/rollback reason. The scheduled Checker update check defaults to once per hour and can be changed with `cadence checker-updates`.
 
 ### Change polling settings
 
-Settings are saved by the Home Lab and survive its restart and checker updates. Normal defaults are a five-second interval with all feeds enabled. Each feed uses the default unless it has an override.
+Settings are saved by the Home Lab and survive its restart and checker updates. Each feed uses the shared default unless it has its own interval. The `interval` command shows the effective interval and enabled state for every feed.
 
 ```powershell
-# Change the default interval for feeds without an override (1 to 1800 seconds)
-& $python .\checker_status.py --key $key --interval 5
+# Read the default and each feed's effective interval
+& $python .\checker_status.py --key $key interval
 
-# Override intervals per feed (seconds); "default" removes that feed override
-& $python .\checker_status.py --key $key --feed-interval notices=300 --feed-interval placement_company=60 --feed-interval internship_company=default
+# Set the shared default (1 to 1800 seconds)
+& $python .\checker_status.py --key $key interval 5
+
+# Set an individual feed, or make it inherit the shared default again
+& $python .\checker_status.py --key $key interval notices 300
+& $python .\checker_status.py --key $key interval placement 60
+& $python .\checker_status.py --key $key interval internship 300
+& $python .\checker_status.py --key $key interval placement default
 
 # Pause or resume individual feeds
 & $python .\checker_status.py --key $key --feed notices=off
@@ -149,14 +156,47 @@ Settings are saved by the Home Lab and survive its restart and checker updates. 
 & $python .\checker_status.py --key $key --feed placement_company=off
 & $python .\checker_status.py --key $key --feed internship_company=off
 
-# Set the interval and multiple feed switches together
-& $python .\checker_status.py --key $key --interval 5 --feed notices=on --feed placement_company=on --feed internship_company=on
+# Set the default interval and feed switches together
+& $python .\checker_status.py --key $key interval 5 --feed notices=on --feed placement_company=on --feed internship_company=on
 
 # Restore the five-second interval and enable every feed
 & $python .\checker_status.py --key $key --defaults
 ```
 
-Feed names are `notices`, `placement_company`, and `internship_company`. Turning a feed off is a manual override; it remains off until turned on or `--defaults` is used. By default, feeds continue to be checked even when nobody is subscribed.
+Use the positional `interval` subcommand for new commands; the former `--interval N` spelling remains accepted as a compatibility alias for existing scripts. Shared intervals and feed switches use the existing settings mailbox. Per-feed intervals are confirmed from the Home Lab reply; a v1.1.11 worker does not support them, so the client reports when an override was not applied. The sidecar preserves existing overrides through that older runtime; use the v1.2 CLI to change or clear them. Feed names for switches are `notices`, `placement_company`, and `internship_company`; interval commands accept the shorter names `notices`, `placement`, and `internship`. Turning a feed off is a manual override; it remains off until turned on or `--defaults` is used. By default, feeds continue to be checked even when nobody is subscribed.
+
+### Pause the Home Lab and tune runtime schedules
+
+The `power` mailbox is handled by the supervisor, so the supervisor can keep running while the worker is paused. A paused Home Lab stops feed polling, heartbeat publishing, app-version checks and Checker self-updates. It checks only the power mailbox, by default once per minute. The control check can be set from 15 seconds to 60 minutes.
+
+```powershell
+# Show desired/applied power state, module switches, and schedules
+& $python .\checker_status.py --key $key power status
+
+# Pause until manually turned on, or pause for 7 days (604800 seconds)
+& $python .\checker_status.py --key $key power off
+& $python .\checker_status.py --key $key power off --for 604800
+& $python .\checker_status.py --key $key power on
+
+# List and change runtime schedules; all values are seconds
+& $python .\checker_status.py --key $key cadence
+& $python .\checker_status.py --key $key cadence power-mailbox 60
+& $python .\checker_status.py --key $key cadence mailboxes 15
+& $python .\checker_status.py --key $key cadence heartbeat 30
+& $python .\checker_status.py --key $key cadence app-versions 300
+& $python .\checker_status.py --key $key cadence checker-updates 3600
+
+# Turn individual services off/on; timed module pauses auto-enable after the given seconds
+& $python .\checker_status.py --key $key module
+& $python .\checker_status.py --key $key module heartbeat off --for 432000
+& $python .\checker_status.py --key $key module heartbeat on
+& $python .\checker_status.py --key $key module checker-updates off
+& $python .\checker_status.py --key $key module mailboxes off
+```
+
+Cadence defaults and limits: power mailbox 60 seconds (15–3600); active mailboxes 15 seconds (15–3600); heartbeat 30 seconds (15–3600); app-version checks 300 seconds (300–86400); Checker self-updates 3600 seconds (300–86400). The heartbeat expiry is extended with its configured cadence so a healthy host is not dropped between heartbeats. Timed power/module pauses accept 15–2,592,000 seconds (15 seconds to 30 days); omitting `--for` means stay off until manually turned on. A timed duration starts when the supervisor applies the command, and `power status` shows pending changes. The supervisor schedules a Firestore check for the timer deadline; if Firestore is unavailable, it retries using the normal short backoff. If a module timer expires while master power is still off, the saved module setting becomes on, but it stays inactive until master power resumes.
+
+Master power affects the Home Lab-managed instance only; a separately running Windows tray is independent. While paused, normal status/settings/stats/log/worker mailboxes are inactive, but `power` and the power/mailbox cadence controls remain available. Log cleanup checks hourly while active for exports at least 24 hours old; a force-resume also runs a catch-up sweep. No cleanup runs while master-paused, and a failed sweep retries every minute while active without delaying worker startup. The worker refreshes feed baselines without sending a backlog of notifications. Bootstrap release validation requires a Firestore heartbeat while the heartbeat module is enabled; turning heartbeat off allows local worker/feed health validation but removes that heartbeat signal. The supervisor watchdog and update-readiness checks remain fixed safety loops.
 
 ### Inspect activity, restart the worker, or download logs
 
