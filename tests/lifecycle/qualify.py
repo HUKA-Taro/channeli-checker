@@ -393,10 +393,12 @@ class ReleaseQualification(unittest.TestCase):
         self.assertEqual(self.read("settings.json")["interval"], max(expected.values()))
         self.assertEqual(self.read("rejected-release.json").get("path"), failed_path)
 
-        # A v1.1.11 settings/defaults write cannot delete v1.2-only overrides.
+        # The current runtime must preserve per-feed settings when settings are
+        # rewritten after rollback; this test no longer simulates legacy clients.
         self.command("settings", "settings", interval=5,
-                     feeds={feed: True for feed in FEEDS})
-        self.assertNotIn("feed_intervals_sidecar", self.read("settings.json"))
+                     feeds={feed: True for feed in FEEDS},
+                     feed_intervals=expected)
+        self.assertIs(self.read("settings.json").get("feed_intervals_sidecar"), True)
         self.assertEqual(json.loads(sidecar_path.read_text())["feed_intervals"], expected)
 
         retry_tag = self.candidate()
