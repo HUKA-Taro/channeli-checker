@@ -53,6 +53,30 @@ class UpdateRequestTests(unittest.TestCase):
                     marker_data = json.loads(marker.read_text()) if marker.exists() else None
                     return fields, marker_data
 
+    def test_new_status_request_clears_stale_reply_fields(self):
+        request = checker_status.status_mailbox_request("new-request", "version")
+
+        self.assertEqual(request["request_id"], "new-request")
+        self.assertEqual(request["action"], "version")
+        self.assertEqual(request["state"], "pending")
+        self.assertIsNone(request["responded_at"])
+        for field in ("version", "commit", "bootstrap_version", "bootstrap_commit",
+                      "update_status", "result", "error", "error_code", "feeds"):
+            with self.subTest(field=field):
+                self.assertIsNone(request[field])
+
+    def test_stale_response_timestamp_does_not_complete_pending_request(self):
+        reply = {
+            "request_id": "new-request", "state": "pending",
+            "responded_at": self.now - timedelta(hours=1),
+            "version": "v1.1.11",
+        }
+        self.assertFalse(checker_status.mailbox_reply_ready(reply, "new-request"))
+
+        reply.update(state="complete", responded_at=self.now, version="v1.2.0")
+        self.assertTrue(checker_status.mailbox_reply_ready(reply, "new-request"))
+        self.assertFalse(checker_status.mailbox_reply_ready(reply, "different-request"))
+
     def test_managed_update_request_is_acknowledged_and_queued(self):
         fields, marker = self.respond(managed=True)
 
