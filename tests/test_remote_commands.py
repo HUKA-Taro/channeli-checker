@@ -78,8 +78,14 @@ class Mailbox:
         self.version += 1
         self.updates.append(dict(fields))
         if fields.get("state") == "pending":
-            self.request = dict(fields)
-            self.data = {**fields, "state": "complete", "result": self.reply}
+            self.request = {}
+            for name, value in fields.items():
+                if value is checker_status.DELETE_FIELD:
+                    self.data.pop(name, None)
+                else:
+                    self.request[name] = value
+                    self.data[name] = value
+            self.data.update(state="complete", result=self.reply)
         else:
             self.data.update(fields)
 
@@ -103,6 +109,7 @@ class PowerReference:
         self.data = None if data is None else dict(data)
         self.version = 0
         self.read_time = datetime.now(timezone.utc)
+        self.updates = []
 
     def get(self, **_kwargs):
         return PowerSnapshot(self)
@@ -110,6 +117,7 @@ class PowerReference:
     def update(self, fields, option=None, **_kwargs):
         if option != {"last_update_time": self.version}:
             raise FailedPrecondition("Power settings changed")
+        self.updates.append(dict(fields))
         self.data.update(fields)
         self.version += 1
         self._reply_to_status(fields)
@@ -232,11 +240,17 @@ class RemoteCommandTests(unittest.TestCase):
         self.assertEqual(checker_status.parse_interval_command(["5"]), {
             "mode": "set", "interval": 5, "feed_intervals": {},
         })
+        self.assertEqual(checker_status.parse_interval_command(["placement_company", "60"]), {
+            "mode": "set", "interval": None, "feed_intervals": {"placement_company": 60},
+        })
         self.assertEqual(checker_status.parse_interval_command(["placement", "60"]), {
             "mode": "set", "interval": None, "feed_intervals": {"placement_company": 60},
         })
         self.assertEqual(checker_status.parse_interval_command(["internship", "default"]), {
             "mode": "set", "interval": None, "feed_intervals": {"internship_company": None},
+        })
+        self.assertEqual(checker_status.parse_interval_command(["internship_company", "600"]), {
+            "mode": "set", "interval": None, "feed_intervals": {"internship_company": 600},
         })
         self.assertEqual(checker_status.parse_interval_command([
             "5", "notices", "300", "placement", "60", "internship", "default",
@@ -489,6 +503,24 @@ class RemoteCommandTests(unittest.TestCase):
                 enabled, _cadence, _reason = checker_status.remote_mailbox_policy(object())
                 self.assertEqual(enabled, expected)
 
+    def test_mailboxes_module_can_be_reenabled_via_power_mailbox_when_off(self):
+        ref = PowerReference({
+            "desired_state": "active", "applied_state": "active",
+            "modules": {"mailboxes": False},
+        })
+        with patch("checker_status.mailbox", return_value=(FakeMailboxClient(), object())), \
+                patch("checker_status.remote_mailbox_policy",
+                      side_effect=AssertionError("normal mailbox gate should be bypassed")), \
+                patch("checker_status.mailbox_ref", return_value=ref), \
+                patch("sys.argv", ["checker_status.py", "--key", "unused.json",
+                                    "--module", "mailboxes", "on"]), \
+                patch("sys.stdout", new_callable=io.StringIO):
+            self.assertEqual(checker_status.main(), 0)
+        self.assertTrue(ref.data["modules"]["mailboxes"])
+        self.assertEqual(ref.data["last_control"], {
+            "kind": "module", "action": "on", "target": "mailboxes",
+        })
+
     def test_normal_remote_commands_fail_closed_when_power_state_cannot_be_read(self):
         with patch("checker_status.mailbox_ref", side_effect=OSError("offline")):
             enabled, cadence, reason = checker_status.remote_mailbox_policy(object())
@@ -511,12 +543,21 @@ class RemoteCommandTests(unittest.TestCase):
         self.assertFalse(enabled)
 
     def test_control_status_lists_cadences_and_modules_without_waiting_for_worker(self):
-        ref = PowerReference({"desired_state": "active", "applied_state": "active"})
+        ref = PowerReference({
+            "desired_state": "active", "applied_state": "active",
+            "status_response_request_id": "old-status-request",
+            "status_responded_at": datetime.now(timezone.utc),
+            "status_response": {"desired_state": "paused"},
+        })
         with patch("checker_status.mailbox_ref", return_value=ref), patch(
                 "sys.stdout", new_callable=io.StringIO) as output:
             self.assertEqual(remote_commands.execute_control(FakeMailboxClient(), {
                 "kind": "cadence", "action": "list",
             }), 0)
+        request = next(update for update in ref.updates if "status_request_id" in update)
+        self.assertIsNone(request["status_response_request_id"])
+        self.assertIsNone(request["status_responded_at"])
+        self.assertIsNone(request["status_response"])
         self.assertIn("Power mailbox check: 60 sec (1 min)", output.getvalue())
         self.assertIn("App version checks: 300 sec (5 min)", output.getvalue())
         self.assertIn("Checker updates: 3600 sec (1 hour)", output.getvalue())
@@ -585,6 +626,46 @@ class RemoteCommandTests(unittest.TestCase):
                     self.assertEqual(remote_commands.execute(client, args), 0)
                 mailbox_ref.assert_called_once_with(client, "settings")
 
+    def test_consecutive_settings_requests_clear_old_mailbox_fields(self):
+        mailbox = Mailbox(previous={
+            "request_id": "old-request",
+            "state": "complete",
+            "action": "settings",
+            "reset": True,
+            "interval": 60,
+            "feeds": {"internship_company": True},
+            "feed_intervals": {"placement_company": 300, "internship_company": 600},
+            "future_mailbox_field": "old value",
+            "result": {"interval": 60},
+        })
+        client = FakeMailboxClient()
+        with patch("checker_status.mailbox_ref", return_value=mailbox), \
+                patch("sys.stdout", new_callable=io.StringIO):
+            self.assertEqual(remote_commands.execute(client, arguments(defaults=True)), 0)
+
+        self.assertTrue(mailbox.request["reset"])
+        self.assertNotIn("interval", mailbox.request)
+        self.assertNotIn("feeds", mailbox.request)
+        self.assertNotIn("feed_intervals", mailbox.request)
+        self.assertNotIn("future_mailbox_field", mailbox.data)
+        self.assertNotIn("interval", mailbox.data)
+        self.assertNotIn("feed_intervals", mailbox.data)
+
+        mailbox.reply = {"interval": 60, "feeds": {},
+                         "feed_intervals": {"placement_company": 300}}
+        args = arguments(interval_command={
+            "mode": "set", "interval": None,
+            "feed_intervals": {"placement_company": 300},
+        })
+        with patch("checker_status.mailbox_ref", return_value=mailbox), \
+                patch("sys.stdout", new_callable=io.StringIO):
+            self.assertEqual(remote_commands.execute(client, args), 0)
+
+        self.assertEqual(mailbox.request["feed_intervals"], {"placement_company": 300})
+        self.assertNotIn("reset", mailbox.request)
+        self.assertNotIn("interval", mailbox.request)
+        self.assertNotIn("feeds", mailbox.request)
+
     def execute(self, mailbox, args, before_cleanup=None):
         class Batch:
             def __init__(self):
@@ -622,6 +703,34 @@ class RemoteCommandTests(unittest.TestCase):
             "placement_company": True,
             "internship_company": False,
         })
+
+    def test_feed_switch_accepts_placement_alias_and_canonical_name(self):
+        for feed_name in ("placement", "placement_company"):
+            with self.subTest(feed_name=feed_name):
+                mailbox = Mailbox(reply={
+                    "interval": 5,
+                    "feeds": {"placement_company": False},
+                })
+                with patch("checker_status.mailbox_ref", return_value=mailbox), \
+                        patch("sys.stdout", new_callable=io.StringIO):
+                    self.assertEqual(remote_commands.execute(
+                        FakeMailboxClient(), arguments(feed=[f"{feed_name}=off"])
+                    ), 0)
+                self.assertEqual(mailbox.request["feeds"], {"placement_company": False})
+
+    def test_feed_switch_accepts_internship_alias_and_canonical_name(self):
+        for feed_name in ("internship", "internship_company"):
+            with self.subTest(feed_name=feed_name):
+                mailbox = Mailbox(reply={
+                    "interval": 5,
+                    "feeds": {"internship_company": False},
+                })
+                with patch("checker_status.mailbox_ref", return_value=mailbox), \
+                        patch("sys.stdout", new_callable=io.StringIO):
+                    self.assertEqual(remote_commands.execute(
+                        FakeMailboxClient(), arguments(feed=[f"{feed_name}=off"])
+                    ), 0)
+                self.assertEqual(mailbox.request["feeds"], {"internship_company": False})
 
     def test_settings_request_includes_per_feed_overrides_and_default_clears(self):
         mailbox = Mailbox(reply={
@@ -734,5 +843,19 @@ class RemoteCommandTests(unittest.TestCase):
                 remote_commands.execute(FakeMailboxClient(), arguments(interval_command={
                     "mode": "set", "interval": 30, "feed_intervals": {},
                 }))
+
+    def test_running_mailbox_respects_server_command_lease_before_replacement(self):
+        now = datetime.now(timezone.utc)
+        mailbox = Mailbox(previous={
+            "state": "running", "request_id": "long-running",
+            "requested_at": now - timedelta(minutes=10),
+            "started_at": now - timedelta(minutes=5),
+        })
+        with patch("checker_status.mailbox_ref", return_value=mailbox):
+            with self.assertRaisesRegex(ValueError, "already busy"):
+                remote_commands.execute(FakeMailboxClient(), arguments(
+                    stats=True, mailbox_timeout_seconds=45,
+                ))
+        self.assertIsNone(mailbox.request)
 
 

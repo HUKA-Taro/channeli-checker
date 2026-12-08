@@ -190,7 +190,7 @@ The `--interval` command reads or changes the shared polling default and per-fee
 & $python .\checker_status.py --key $key --defaults
 ```
 
-Interval names are case-insensitive: `notices`; `placement` or `placement_company`; `internship` or `internship_company`. For repeated switches, `--feed` accepts the exact names `notices`, `placement_company`, and `internship_company`, followed by `=on` or `=off`. `--feed` can be used by itself or with an interval **change**, but not with an interval read or `--defaults`.
+Interval and `--feed` names are case-insensitive: `notices`; `placement` or `placement_company`; `internship` or `internship_company`. Both placement names map to the same `placement_company` feed, and both internship names map to the same `internship_company` feed. For repeated switches, use `--feed NAME=on|off`. `--feed` can be used by itself or with an interval **change**, but not with an interval read or `--defaults`.
 
 Per-feed overrides are stored in `.local-checker/feed-intervals.json`. A compatibility mirror in `settings.json` helps older adjacent runtimes preserve a safe schedule. If an older runtime cannot confirm a requested override, the CLI reports that rather than claiming the change was applied.
 

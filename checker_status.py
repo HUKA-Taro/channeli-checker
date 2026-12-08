@@ -12,7 +12,7 @@ from uuid import uuid4
 
 from firebase_admin import credentials
 from google.api_core.exceptions import AlreadyExists, FailedPrecondition
-from google.cloud.firestore import Client, SERVER_TIMESTAMP
+from google.cloud.firestore import Client, DELETE_FIELD, SERVER_TIMESTAMP
 
 
 CONTROL_DOC = "checker_status/homelab_control"
@@ -73,17 +73,29 @@ def status_mailbox_request(request_id, action):
         "requested_at": SERVER_TIMESTAMP,
         "action": action,
         "state": "pending",
+        "started_at": None,
+        "completed_at": None,
         "responded_at": None,
         "version": None,
         "commit": None,
         "bootstrap_version": None,
         "bootstrap_commit": None,
         "update_status": None,
+        "update_state": None,
+        "progress_updated_at": None,
         "result": None,
         "error": None,
         "error_code": None,
+        "managed": None,
         "feeds": None,
     }
+
+
+def fresh_mailbox_request_fields(request, previous):
+    """Remove every prior document field omitted from the next mailbox request."""
+    fields = {name: DELETE_FIELD for name in previous if name not in request}
+    fields.update(request)
+    return fields
 
 
 def _timestamp_seconds(value):
@@ -725,7 +737,10 @@ def main():
                         help="Ask the Home Lab for cadence status, or use NAME SECONDS.")
     action.add_argument("--interval", nargs="*", metavar="VALUE",
                         help="Read intervals, or set a default and/or FEED SECONDS pairs.")
-    parser.add_argument("--feed", action="append", help="Persist a feed switch, e.g. notices=off.")
+    parser.add_argument("--feed", action="append",
+                        help=("Persist a feed switch, e.g. placement=off or "
+                              "placement_company=off; internship=on or "
+                              "internship_company=on."))
     parser.add_argument("--for", dest="duration_seconds", type=int,
                         help="Apply an off state for this many seconds (15 to 2,592,000).")
     parser.add_argument("--output", help="Destination ZIP for downloaded logs.")
@@ -802,7 +817,7 @@ def main():
         try:
             if existing.exists:
                 ref.update(
-                    request,
+                    fresh_mailbox_request_fields(request, current),
                     option=client.write_option(last_update_time=existing.update_time),
                     **RPC_OPTIONS,
                 )
