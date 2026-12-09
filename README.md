@@ -49,18 +49,87 @@ Configure Docker, systemd, or the hosting service to restart the configured `run
 ## How the pieces fit together
 
 ```mermaid
-flowchart TD
-    A[run_homelab.py<br/>persistent bootstrap] --> B[runtime_supervisor.py<br/>worker and update supervisor]
-    B --> C[run_local.py<br/>polling worker]
-    C --> D[poller.py<br/>fetch, compare, snapshot, notify]
-    B --> E[bootstrap_updater.py<br/>temporary bootstrap handoff]
-    F[checker_status.py<br/>admin laptop command] --> G[(Firestore mailboxes)]
-    G --> B
-    C --> H[(Firebase Cloud Messaging)]
-    B --> I[(Firestore status and app policies)]
+flowchart LR
+    subgraph Workstations["Workstations and apps"]
+        CLI["Admin laptop<br/>checker_status.py + remote_commands.py"]
+        Tray["Optional Windows tray<br/>checker_tray.py"]
+        Apps["Noticeboard and Placement apps"]
+    end
+
+    subgraph HomeLab["Managed Home Lab"]
+        HostManager["Container or service manager"]
+        Bootstrap["run_homelab.py<br/>fixed bootstrap"]
+        Supervisor["runtime_supervisor.py<br/>starts worker; handles power and Checker updates"]
+        Worker["run_local.py<br/>polling and managed service threads"]
+        Poller["poller.py<br/>due feed checks, fetch, diff, push"]
+        Control["runtime_control.py<br/>settings, mailbox processing, metrics"]
+        AppVersions["app_versions.py<br/>release validation"]
+        State[(".local-checker<br/>settings, snapshots, logs, recovery state")]
+    end
+
+    subgraph Firestore["Firestore control plane"]
+        Mailboxes[("homelab_control/mailboxes<br/>commands and replies")]
+        PublicStatus[("checker_status/public + hosts<br/>heartbeat and feed status")]
+        Policies[("app_versions<br/>minimum supported builds")]
+    end
+
+    subgraph Services["External services"]
+        Channeli["Channel i feed APIs"]
+        GitHub["GitHub Releases"]
+        FCM["Firebase Cloud Messaging"]
+    end
+
+    HostManager -->|starts and restarts the fixed command| Bootstrap
+    Bootstrap -->|starts and monitors| Supervisor
+    Supervisor -->|spawns and restarts| Worker
+    Worker -->|runs| Poller
+    Poller -->|requests each feed when due| Channeli
+    Poller -->|new or updated feed alerts| FCM
+    FCM --> Apps
+
+    Poller -->|reads feed switches and intervals; records metrics| Control
+    Poller -->|saves feed snapshots| State
+    Worker -->|worker health and service settings| Control
+    Supervisor <-->|power and service settings| Control
+    Control <-->|local runtime files| State
+
+    CLI -->|writes requests and reads replies| Mailboxes
+    Mailboxes -->|power commands| Supervisor
+    Mailboxes -->|module, settings, admin commands, and status queries| Worker
+    Supervisor -->|power status replies| Mailboxes
+    Worker -->|status, logs, and command replies| Mailboxes
+    Worker -->|heartbeat and feed health| PublicStatus
+    Worker -->|app release checks| AppVersions
+    AppVersions -->|reads tags and APK metadata| GitHub
+    AppVersions -->|publishes minimum builds| Policies
+    Apps -->|reads backend expiry| PublicStatus
+    Apps -->|reads minimum build policy| Policies
+
+    Tray -.->|runs the same poller locally| Poller
+    Tray -.->|reads and saves local settings| Control
+    Tray -.->|opens the local feed snapshot| State
 ```
 
-The bootstrap is the fixed launch point. The supervisor starts and watches the worker, handles managed controls, and checks for Checker releases. The worker polls feeds and sends notifications. When a release changes the bootstrap itself, a temporary updater validates and installs the new launcher, then exits; the host/service manager must restart the same launch command.
+The Home Lab path runs through the bootstrap and supervisor; the optional Windows tray calls the same feed poller directly. Firestore carries commands and replies, plus the heartbeat and app-version data read by the apps.
+
+### How a Checker release updates the Home Lab
+
+```mermaid
+flowchart LR
+    Supervisor["runtime_supervisor.py"] -->|scheduled release check| GitHub["GitHub Releases"]
+    GitHub -->|candidate source| Candidate["Candidate release"]
+    Candidate --> Validate["Validate candidate and compare bootstrap digest"]
+    Validate -->|bootstrap unchanged: runtime update| RuntimeSwitch["Select candidate runtime<br/>exit 75"]
+    RuntimeSwitch --> Bootstrap["run_homelab.py<br/>starts selected runtime"]
+    Validate -->|bootstrap changed: handoff required| Pending["Record pending bootstrap update<br/>exit 76"]
+    Pending --> Bootstrap
+    Bootstrap -->|launch candidate helper| Updater["bootstrap_updater.py"]
+    Updater -->|backs up and atomically replaces launcher; returns success| Bootstrap
+    Bootstrap -->|exits after successful handoff| Host["Container or service manager"]
+    Host -->|restarts same configured command| Bootstrap
+```
+
+For a bootstrap change, the temporary updater exits after replacing the launcher. The container or service manager must then restart the same configured `run_homelab.py` command.
 
 | File or folder | Role |
 | --- | --- |
