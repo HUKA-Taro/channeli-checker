@@ -56,7 +56,6 @@ def read_json(name, default=None):
         return {} if default is None else default
     return data
 
-
 def read_settings_config():
     """Read shared settings and optional per-feed sidecar without new imports."""
     config = read_json("settings.json")
@@ -91,7 +90,6 @@ def allowed_release(path):
     if not allowed or not resolved.is_dir():
         raise ValueError(f"Release path is outside the managed directories: {resolved}")
     return resolved
-
 
 def active_record(fallback=None):
     saved = read_json("active-release.json")
@@ -229,7 +227,6 @@ def enabled_feeds_healthy(health, config, now=None):
             return False
     return True
 
-
 def max_enabled_feed_interval(config):
     interval = config.get("interval", 5)
     interval = min(interval, 1800) if type(interval) is int and interval >= 1 else 5
@@ -244,7 +241,6 @@ def max_enabled_feed_interval(config):
         value = overrides.get(name, interval)
         values.append(min(value, 1800) if type(value) is int and value >= 1 else interval)
     return max(values, default=interval)
-
 
 def worker_scheduler_interval(config):
     interval = config.get("interval", 5)
@@ -261,14 +257,12 @@ def worker_scheduler_interval(config):
         values.append(min(value, 1800) if type(value) is int and value >= 1 else interval)
     return min(values, default=interval)
 
-
 def heartbeat_freshness_seconds(config=None):
     config = config if isinstance(config, dict) else read_json("service-config.json")
     cadences = config.get("cadences", {}) if isinstance(config, dict) else {}
     seconds = cadences.get("heartbeat", 30) if isinstance(cadences, dict) else 30
     seconds = seconds if type(seconds) is int and 15 <= seconds <= 3600 else 30
     return max(90, seconds * 3)
-
 
 def ready_for(process, status, require_feeds=False):
     if status.get("pid") != process.pid:
@@ -338,13 +332,11 @@ def confirm_installed_restart(release, status):
     (RUNTIME / "restart-confirmation.json").unlink(missing_ok=True)
     logging.info("Installed bootstrap restart confirmed: %s", pending.get("version"))
 
-
 def _heartbeat_confirmation_required():
     """Read the setting with the fixed launcher's stdlib reader for old checkouts."""
     config = read_json("service-config.json")
     modules = config.get("modules", {})
     return not (isinstance(modules, dict) and modules.get("heartbeat") is False)
-
 
 def recover_installed_restart(reason):
     pending = read_json("restart-confirmation.json")
@@ -377,7 +369,6 @@ def recover_installed_restart(reason):
     (RUNTIME / "restart-confirmation.json").unlink(missing_ok=True)
     logging.error("INSTALLED_STARTUP_FAILED: %s; restored previous bootstrap", reason)
     return True
-
 
 def run_supervisor(key_path, release, on_ready=None, handoff_token=None):
     release = allowed_release(release)
@@ -463,7 +454,6 @@ def run_supervisor(key_path, release, on_ready=None, handoff_token=None):
     stop_process(process)
     return process.returncode, confirmed
 
-
 def candidate_ready_callback(token, release, active, previous_bootstrap=None):
     def mark_ready(status):
         previous_runtime = active.get("previous") or str(SOURCE_ROOT)
@@ -493,7 +483,6 @@ def candidate_ready_callback(token, release, active, previous_bootstrap=None):
         })
         logging.info("Candidate bootstrap is healthy and has taken ownership: %s", ROOT)
     return mark_ready
-
 
 def run_locked(key_path, initial_release=None, handoff_token=None, previous_bootstrap=None):
     first = True
@@ -570,7 +559,6 @@ def run_locked(key_path, initial_release=None, handoff_token=None, previous_boot
         STOP.wait(delay)
     return "stopped", {}
 
-
 def rollback_bootstrap_transition(candidate, reason):
     failure = read_json("update-status.json")
     pending = read_json("pending-bootstrap-update.json")
@@ -596,7 +584,6 @@ def rollback_bootstrap_transition(candidate, reason):
         "at": time.time(),
     })
     (RUNTIME / "pending-bootstrap-update.json").unlink(missing_ok=True)
-
 
 def handoff_to_candidate(key_path, pending):
     try:
@@ -640,10 +627,8 @@ def handoff_to_candidate(key_path, pending):
         rollback_bootstrap_transition(candidate, "Bootstrap handoff was stopped")
     return False
 
-
 def stop(*_):
     STOP.set()
-
 
 def run_bootstrap_loop(args, key_path, parser):
     retry_attempt = 0
@@ -692,7 +677,6 @@ def run_bootstrap_loop(args, key_path, parser):
         STOP.wait(delay)
     return 0
 
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("firebase_key", type=Path)
@@ -738,7 +722,6 @@ def main():
         write_json("restart-confirmation.json", pending_restart)
         logging.info("Checking installed restart for %s", pending_restart.get("version"))
     return run_bootstrap_loop(args, key_path, parser)
-
 
 if __name__ == "__main__":
     os.umask(0o077)

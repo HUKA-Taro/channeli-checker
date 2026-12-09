@@ -15,9 +15,10 @@ from firebase_admin import credentials
 from PIL import Image, ImageDraw
 import pystray
 
-from poller import NOTICE_TOPIC, PLACEMENT_TOPIC, feeds, poll_feeds, send_push
+from poller import (NOTICE_TOPIC, PLACEMENT_TOPIC, feeds, poll_feeds, send_push,
+                    wait_for_next_poll)
 from run_local import RUNTIME_DIR, Snapshot
-from runtime_control import configure_logging, feed_interval, scheduler_interval, settings, write_settings
+from runtime_control import configure_logging, feed_interval, settings, write_settings
 
 
 APPS = {"Noticeboard V2": NOTICE_TOPIC, "Placement V2": PLACEMENT_TOPIC}
@@ -329,13 +330,14 @@ class CheckerWindow:
             logging.warning("Install requirements.txt to enable Firestore status and app version publishing")
         try:
             while not self.stop_requested.is_set():
-                started = time.monotonic()
                 completed_baselines = poll_feeds(snapshot, baseline_feeds=baseline_pending)
                 baseline_pending.difference_update(completed_baselines or ())
                 counts = snapshot.counts()
                 self.actions.put((self.update_feed_status, (counts,)))
-                while not self.stop_requested.is_set() and time.monotonic() - started < scheduler_interval():
-                    self.stop_requested.wait(min(1, max(0, scheduler_interval() - (time.monotonic() - started))))
+                if not wait_for_next_poll(
+                        snapshot, self.stop_requested,
+                        baseline_feeds=baseline_pending):
+                    break
         except Exception:
             logging.exception("Checker stopped unexpectedly")
             error = True
