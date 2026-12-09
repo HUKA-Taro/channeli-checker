@@ -304,6 +304,204 @@ class RuntimeTests(unittest.TestCase):
                 poller.poll_feeds(blob)
         self.assertCountEqual(requested, [definitions["placement_company"]["url"],
                                          definitions["internship_company"]["url"]])
+
+    def test_next_poll_delay_uses_each_feeds_own_due_time(self):
+        current = datetime(2026, 12, 9, tzinfo=timezone.utc)
+        definitions = poller.feeds()
+        saved = {
+            "notices": {
+                "url": definitions["notices"]["url"],
+                "checked_at": (current - timedelta(seconds=29.8)).isoformat(),
+                "records": {},
+            },
+            "placement_company": {
+                "url": definitions["placement_company"]["url"],
+                "checked_at": (current - timedelta(seconds=270)).isoformat(),
+                "records": {},
+            },
+            "internship_company": {
+                "url": definitions["internship_company"]["url"],
+                "checked_at": current.isoformat(),
+                "records": {},
+            },
+        }
+        control.write_settings({
+            "interval": 5,
+            "feeds": {"internship_company": False},
+            "feed_intervals": {"notices": 30, "placement_company": 300,
+                               "internship_company": 600},
+        })
+        blob = Snapshot()
+        blob.upload_blob(json.dumps({"feeds": saved}), overwrite=True)
+        with patch.object(poller, "now", return_value=current), \
+                patch.object(poller, "feed_interval", side_effect=control.feed_interval):
+            # At a 30-second start-anchored sweep, the notice request would be
+            # checked just before its 30-second deadline and wait a full sweep.
+            # The due-time scheduler should instead wake when the final 0.2s is up.
+            self.assertAlmostEqual(
+                poller.seconds_until_next_poll(blob), 0.2, places=2)
+
+            saved["notices"]["checked_at"] = current.isoformat()
+            blob.upload_blob(json.dumps({"feeds": saved}), overwrite=True)
+            self.assertAlmostEqual(
+                poller.seconds_until_next_poll(blob), 30.0, places=2)
+
+    def test_next_poll_delay_respects_retry_and_startup_baselines(self):
+        current = datetime(2026, 12, 9, tzinfo=timezone.utc)
+        definitions = poller.feeds()
+        blob = Snapshot()
+        blob.upload_blob(json.dumps({"feeds": {
+            "notices": {
+                "url": definitions["notices"]["url"],
+                "checked_at": (current - timedelta(seconds=600)).isoformat(),
+                "retry_until": (current + timedelta(seconds=7)).isoformat(),
+                "retry_count": 1,
+                "records": {},
+            },
+        }}), overwrite=True)
+        control.write_settings({"interval": 5, "feeds": {"placement_company": False,
+                                                            "internship_company": False},
+                                "feed_intervals": {"notices": 30}})
+        with patch.object(poller, "now", return_value=current), \
+                patch.object(poller, "feed_interval", side_effect=control.feed_interval):
+            self.assertEqual(poller.seconds_until_next_poll(blob), 7.0)
+            self.assertEqual(
+                poller.seconds_until_next_poll(blob, baseline_feeds={"notices"}), 7.0)
+            blob.upload_blob(json.dumps({"feeds": {}}), overwrite=True)
+            self.assertEqual(
+                poller.seconds_until_next_poll(blob, baseline_feeds={"notices"}), 0.0)
+
+    def test_expired_retry_deadline_retries_without_waiting_for_regular_interval(self):
+        current = datetime(2026, 12, 9, tzinfo=timezone.utc)
+        definition = poller.feeds()["notices"]
+        blob = Snapshot()
+        blob.upload_blob(json.dumps({"feeds": {"notices": {
+            "url": definition["url"],
+            "checked_at": (current - timedelta(seconds=5)).isoformat(),
+            "retry_until": (current - timedelta(seconds=1)).isoformat(),
+            "retry_count": 1,
+            "records": {"saved": {"hash": "old"}},
+        }}}), overwrite=True)
+        control.write_settings({"interval": 5, "feeds": {"placement_company": False,
+                                                            "internship_company": False},
+                                "feed_intervals": {"notices": 300}})
+        with patch.object(poller, "now", return_value=current), \
+                patch.object(poller, "feed_interval", side_effect=control.feed_interval):
+            # poll_feeds treats an expired retry_until as immediately eligible,
+            # even though the prior successful check is still within 300s.
+            self.assertEqual(poller.seconds_until_next_poll(blob), 0.0)
+
+    def test_next_poll_delay_recalculates_after_feed_interval_change(self):
+        current = datetime(2026, 12, 9, tzinfo=timezone.utc)
+        definition = poller.feeds()["notices"]
+        blob = Snapshot()
+        blob.upload_blob(json.dumps({"feeds": {"notices": {
+            "url": definition["url"],
+            "checked_at": (current - timedelta(seconds=29)).isoformat(),
+            "records": {},
+        }}}), overwrite=True)
+        with patch.object(poller, "now", return_value=current), \
+                patch.object(poller, "feed_interval", side_effect=control.feed_interval):
+            control.write_settings({"interval": 5, "feeds": {"placement_company": False,
+                                                                 "internship_company": False},
+                                    "feed_intervals": {"notices": 30}})
+            self.assertAlmostEqual(poller.seconds_until_next_poll(blob), 1.0, places=2)
+            control.write_settings({"interval": 5, "feeds": {"placement_company": False,
+                                                                 "internship_company": False},
+                                    "feed_intervals": {"notices": 60}})
+            self.assertAlmostEqual(poller.seconds_until_next_poll(blob), 31.0, places=2)
+
+    def test_poll_worker_simulates_default_and_mixed_feed_cadences(self):
+        feeds = poller.feeds()
+        request_latency = 0.05
+        cases = (
+            ("all default", 5, {}, set(), 40),
+            ("one default", 15,
+             {"placement_company": 30, "internship_company": 60}, set(), 180),
+            ("two defaults", 10, {"internship_company": 30}, set(), 90),
+            ("per-feed 5-10-15", 30,
+             {"notices": 5, "placement_company": 10, "internship_company": 15},
+             set(), 90),
+            ("per-feed 15-30-60", 5,
+             {"notices": 15, "placement_company": 30, "internship_company": 60},
+             set(), 180),
+            ("notices only", 5,
+             {"notices": 30, "placement_company": 60, "internship_company": 60},
+             {"placement_company", "internship_company"}, 90),
+        )
+
+        class VirtualClock:
+            def __init__(self):
+                self.started = datetime(2026, 12, 9, tzinfo=timezone.utc)
+                self.current = self.started
+
+            def now(self):
+                return self.current
+
+            def advance(self, seconds):
+                self.current += timedelta(seconds=seconds)
+
+            def elapsed(self):
+                return (self.current - self.started).total_seconds()
+
+        class VirtualStop:
+            def __init__(self, clock, duration):
+                self.clock = clock
+                self.duration = duration
+
+            def is_set(self):
+                return self.clock.elapsed() >= self.duration
+
+            def wait(self, seconds):
+                self.clock.advance(seconds)
+                return self.is_set()
+
+        for label, default, overrides, disabled, duration in cases:
+            with self.subTest(label=label):
+                clock = VirtualClock()
+                requested_at = {name: [] for name in feeds}
+                control.write_settings({
+                    "interval": default,
+                    "feeds": {name: False for name in disabled},
+                    "feed_intervals": overrides,
+                })
+                names_by_url = {feed["url"]: name for name, feed in feeds.items()}
+
+                def request(url, **_kwargs):
+                    name = names_by_url[url]
+                    requested_at[name].append(clock.elapsed())
+                    clock.advance(request_latency)
+                    payload = {"results": []} if name == "notices" else []
+                    return SimpleNamespace(
+                        status_code=200,
+                        headers={},
+                        raise_for_status=lambda: None,
+                        json=lambda: payload,
+                    )
+
+                with patch.object(poller, "now", side_effect=clock.now), \
+                        patch.object(poller, "feed_interval",
+                                     side_effect=control.feed_interval), \
+                        patch.object(poller.requests, "get", side_effect=request):
+                    local.poll_worker(Snapshot(), VirtualStop(clock, duration))
+
+                enabled_count = len(feeds) - len(disabled)
+                for name in feeds:
+                    observed = requested_at[name]
+                    if name in disabled:
+                        self.assertEqual(observed, [], label)
+                        continue
+                    self.assertGreaterEqual(len(observed), 2, (label, name))
+                    expected = overrides.get(name, default)
+                    gaps = [later - earlier for earlier, later in zip(observed, observed[1:])]
+                    # checked_at is recorded when a response completes, and due
+                    # feeds share one writer, so allow request time for this feed
+                    # and other simultaneously due feeds, but no extra sweep.
+                    allowance = request_latency * enabled_count + 0.05
+                    self.assertGreaterEqual(min(gaps), expected - 0.001,
+                                            (label, name, min(gaps)))
+                    self.assertLessEqual(max(gaps), expected + allowance,
+                                         (label, name, max(gaps), expected))
     def test_malformed_settings_use_safe_defaults(self):
         control.write_json("settings.json", ["bad"])
         self.assertEqual(control.settings(), {"interval": 5, "feeds": {}, "feed_intervals": {}})
@@ -439,8 +637,10 @@ class RuntimeTests(unittest.TestCase):
                 raise OSError("temporary")
             snapshot.data = b'{"feeds":{}}'
             return {"notices"}
+        def wait_until_stopped(*_args, **_kwargs):
+            return stop.wait(1)
         with patch.object(local, "poll_feeds", side_effect=poll_once), \
-             patch.object(local, "scheduler_interval", return_value=5):
+             patch.object(local, "wait_for_next_poll", side_effect=wait_until_stopped):
             local.poll_worker(snapshot, stop)
         self.assertEqual(attempts, 2)
         self.assertEqual(baseline_calls[0], baseline_calls[1])

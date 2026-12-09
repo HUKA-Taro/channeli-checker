@@ -1,5 +1,5 @@
 import time
-from runtime_control import enabled, feed_interval, metric
+from runtime_control import enabled, feed_interval, metric, settings
 
 import hashlib
 import json
@@ -163,6 +163,56 @@ def retry_delay(response, count):
             except (TypeError, ValueError):
                 pass
     return min(MAX_BACKOFF, 5 * (2 ** min(count, 6)))
+
+
+def seconds_until_next_poll(blob, *, baseline_feeds=()):
+    """Return the time until the next enabled feed is due.
+
+    Feed deadlines are based on each feed's last completed check rather than a
+    shared, start-anchored sweep timer. This avoids making a feed wait another
+    full sweep when its deadline falls just after its previous check in a cycle.
+    """
+    current = now()
+    saved_feeds = load_state(blob).get("feeds", {})
+    baseline_feeds = set(baseline_feeds or ())
+    deadlines = []
+
+    for name, feed in feeds().items():
+        if not enabled(name):
+            continue
+        saved = saved_feeds.get(name, {})
+        retry_value = saved.get("retry_until")
+        retry_until = parse_time(saved.get("retry_until"))
+        retry_pending = (isinstance(retry_value, str)
+                         and retry_until > datetime.min.replace(tzinfo=timezone.utc))
+        if retry_pending:
+            if retry_until > current:
+                deadlines.append(retry_until)
+            else:
+                return 0.0
+            continue
+        if (name in baseline_feeds
+                or saved.get("url") != feed["url"]
+                or not saved.get("checked_at")
+                or "records" not in saved):
+            return 0.0
+        last_success = parse_time(saved.get("checked_at"))
+        deadlines.append(last_success + timedelta(seconds=feed_interval(name)))
+
+    if not deadlines:
+        return float(settings().get("interval", 5))
+    return max(0.0, (min(deadlines) - current).total_seconds())
+
+
+def wait_for_next_poll(blob, stop_event, *, baseline_feeds=()):
+    """Wait until a feed is due while checking settings and stop state promptly."""
+    while not stop_event.is_set():
+        delay = seconds_until_next_poll(blob, baseline_feeds=baseline_feeds)
+        if delay <= 0:
+            return True
+        if stop_event.wait(min(1.0, delay)):
+            return False
+    return False
 
 
 def poll_feeds(blob, *, baseline_feeds=()):

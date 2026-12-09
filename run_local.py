@@ -14,8 +14,8 @@ from types import SimpleNamespace
 import firebase_admin
 from firebase_admin import credentials
 
-from poller import feeds, poll_feeds
-from runtime_control import RUNTIME, configure_logging, feed_interval, scheduler_interval, write_json
+from poller import feeds, poll_feeds, wait_for_next_poll
+from runtime_control import RUNTIME, configure_logging, feed_interval, write_json
 
 
 RUNTIME_DIR = RUNTIME
@@ -62,7 +62,6 @@ def poll_worker(snapshot, worker_stop):
     failures = 0
     baseline_pending = set(feeds())
     while not worker_stop.is_set():
-        started = time.monotonic()
         try:
             completed_baselines = poll_feeds(snapshot, baseline_feeds=baseline_pending)
             baseline_pending.difference_update(completed_baselines or ())
@@ -104,8 +103,9 @@ def poll_worker(snapshot, worker_stop):
             if worker_stop.wait(delay):
                 break
             continue
-        while not worker_stop.is_set() and time.monotonic() - started < scheduler_interval():
-            worker_stop.wait(min(1, max(0, scheduler_interval() - (time.monotonic() - started))))
+        if not wait_for_next_poll(
+                snapshot, worker_stop, baseline_feeds=baseline_pending):
+            break
 
 
 def main():
