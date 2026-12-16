@@ -1,6 +1,7 @@
 """Laptop-side request construction and log-download protocol tests."""
 
 import base64
+import json
 from datetime import datetime, timedelta, timezone
 import io
 from pathlib import Path
@@ -147,7 +148,9 @@ class PowerReference:
             "request_id": data.get("request_id"),
             "applied_request_id": data.get("applied_request_id"),
         }
-        self.data.update(status_response_request_id=request_id, status_response=response)
+        self.data.update(status_response_request_id=request_id,
+                         status_responded_at=datetime.now(timezone.utc),
+                         status_response=response)
         self.version += 1
 
 
@@ -489,6 +492,37 @@ class RemoteCommandTests(unittest.TestCase):
         self.assertIn("Power mailbox check: 60 sec (1 min)", output.getvalue())
         self.assertIn("Heartbeat: off", output.getvalue())
         self.assertIn("Heartbeat: 120 sec (2 min)", output.getvalue())
+
+    def test_power_status_json_preserves_applied_pending_and_resume_fields(self):
+        resume = datetime.now(timezone.utc) + timedelta(days=1)
+        ref = PowerReference({
+            "desired_state": "paused", "applied_state": "active",
+            "request_id": "control-new", "applied_request_id": "control-old",
+            "last_control": {"kind": "power", "action": "off", "duration_seconds": 300},
+            "power_resume_after_seconds": 300,
+            "modules": {"heartbeat": False},
+            "module_resume_at": {"heartbeat": resume},
+        })
+        with patch("checker_status.mailbox_ref", return_value=ref), patch(
+                "sys.stdout", new_callable=io.StringIO) as output:
+            self.assertEqual(remote_commands.execute_control(
+                FakeMailboxClient(), {"kind": "power", "action": "status"}, "json",
+            ), 0)
+
+        payload = json.loads(output.getvalue())
+        self.assertEqual(payload["schema_version"], 1)
+        self.assertEqual(payload["desired_state"], "paused")
+        self.assertEqual(payload["applied_state"], "active")
+        self.assertTrue(payload["pending"])
+        self.assertEqual(payload["pending_command"]["duration_seconds"], 300)
+        self.assertEqual(payload["power"]["resume_after_apply_seconds"], 300)
+        self.assertFalse(payload["modules"]["heartbeat"]["enabled"])
+        self.assertEqual(
+            payload["modules"]["heartbeat"]["resume_at"],
+            resume.astimezone(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"),
+        )
+        self.assertEqual(payload["cadences_seconds"]["power_mailbox"], 60)
+        self.assertIsNotNone(payload["observed_at"])
 
     def test_normal_remote_commands_are_rejected_when_power_or_mailboxes_are_off(self):
         for data, expected in (

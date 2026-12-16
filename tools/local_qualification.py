@@ -38,11 +38,12 @@ def main():
     prepare(directory)
     os.environ.update({
         "FIRESTORE_EMULATOR_HOST": "127.0.0.1:8080", "GCLOUD_PROJECT": "demo-checker-ci",
+        "FIREBASE_AUTH_EMULATOR_HOST": "127.0.0.1:9099",
         "FIREBASE_TEST_KEY": str(directory / "service-account.json"),
         "CHECKER_BASELINE": args.baseline,
         "CHECKER_QUALIFICATION_ARTIFACTS": str(root / ".qualification" / "artifacts"),
     })
-    run("firebase", "emulators:exec", "--project", "demo-checker-ci", "--only", "firestore",
+    run("firebase", "emulators:exec", "--project", "demo-checker-ci", "--only", "firestore,auth",
         "--config", str(directory / "firebase.json"), "python tools/qualify_release.py")
 
 

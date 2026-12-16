@@ -16,6 +16,15 @@ service cloud.firestore {
         && request.resource.data.lastSeenAt == request.time;
     }
 
+    function appMetadata() {
+      return (!('appVersion' in request.resource.data)
+          || (request.resource.data.appVersion is string
+            && request.resource.data.appVersion.matches('^[0-9]+\\.[0-9]+\\.[0-9]+$')))
+        && (!('buildNumber' in request.resource.data)
+          || (request.resource.data.buildNumber is int
+            && request.resource.data.buildNumber > 0));
+    }
+
     function createTimestamps() {
       return request.resource.data.firstSeenAt == request.time
         && (!('lastSignInAt' in request.resource.data)
@@ -61,15 +70,19 @@ service cloud.firestore {
       allow read, delete: if false;
       allow create: if accountDocumentId(accountId)
         && request.resource.data.keys().hasOnly([
-          'name', 'enrollmentNumber', 'firstSeenAt', 'lastSignInAt', 'lastSeenAt'
+          'name', 'enrollmentNumber', 'firstSeenAt', 'lastSignInAt', 'lastSeenAt',
+          'appVersion', 'buildNumber'
         ])
         && identityFields()
+        && appMetadata()
         && createTimestamps();
       allow update: if accountDocumentId(accountId)
         && request.resource.data.keys().hasOnly([
-          'name', 'enrollmentNumber', 'firstSeenAt', 'lastSignInAt', 'lastSeenAt'
+          'name', 'enrollmentNumber', 'firstSeenAt', 'lastSignInAt', 'lastSeenAt',
+          'appVersion', 'buildNumber'
         ])
         && identityFields()
+        && appMetadata()
         && updateTimestamps();
 
       match /devices/{deviceId} {
@@ -78,18 +91,20 @@ service cloud.firestore {
           && deviceDocumentId(deviceId)
           && request.resource.data.keys().hasOnly([
             'name', 'enrollmentNumber', 'androidIdHash',
-            'firstSeenAt', 'lastSignInAt', 'lastSeenAt'
+            'firstSeenAt', 'lastSignInAt', 'lastSeenAt', 'appVersion', 'buildNumber'
           ])
           && identityFields()
+          && appMetadata()
           && request.resource.data.androidIdHash == deviceId
           && createTimestamps();
         allow update: if accountDocumentId(accountId)
           && deviceDocumentId(deviceId)
           && request.resource.data.keys().hasOnly([
             'name', 'enrollmentNumber', 'androidIdHash',
-            'firstSeenAt', 'lastSignInAt', 'lastSeenAt'
+            'firstSeenAt', 'lastSignInAt', 'lastSeenAt', 'appVersion', 'buildNumber'
           ])
           && identityFields()
+          && appMetadata()
           && request.resource.data.androidIdHash == deviceId
           && request.resource.data.androidIdHash == resource.data.androidIdHash
           && updateTimestamps();
@@ -100,15 +115,19 @@ service cloud.firestore {
       allow read, delete: if false;
       allow create: if accountDocumentId(accountId)
         && request.resource.data.keys().hasOnly([
-          'name', 'enrollmentNumber', 'firstSeenAt', 'lastSignInAt', 'lastSeenAt'
+          'name', 'enrollmentNumber', 'firstSeenAt', 'lastSignInAt', 'lastSeenAt',
+          'appVersion', 'buildNumber'
         ])
         && identityFields()
+        && appMetadata()
         && createTimestamps();
       allow update: if accountDocumentId(accountId)
         && request.resource.data.keys().hasOnly([
-          'name', 'enrollmentNumber', 'firstSeenAt', 'lastSignInAt', 'lastSeenAt'
+          'name', 'enrollmentNumber', 'firstSeenAt', 'lastSignInAt', 'lastSeenAt',
+          'appVersion', 'buildNumber'
         ])
         && identityFields()
+        && appMetadata()
         && updateTimestamps();
 
       match /devices/{deviceId} {
@@ -117,22 +136,67 @@ service cloud.firestore {
           && deviceDocumentId(deviceId)
           && request.resource.data.keys().hasOnly([
             'name', 'enrollmentNumber', 'androidIdHash',
-            'firstSeenAt', 'lastSignInAt', 'lastSeenAt'
+            'firstSeenAt', 'lastSignInAt', 'lastSeenAt', 'appVersion', 'buildNumber'
           ])
           && identityFields()
+          && appMetadata()
           && request.resource.data.androidIdHash == deviceId
           && createTimestamps();
         allow update: if accountDocumentId(accountId)
           && deviceDocumentId(deviceId)
           && request.resource.data.keys().hasOnly([
             'name', 'enrollmentNumber', 'androidIdHash',
-            'firstSeenAt', 'lastSignInAt', 'lastSeenAt'
+            'firstSeenAt', 'lastSignInAt', 'lastSeenAt', 'appVersion', 'buildNumber'
           ])
           && identityFields()
+          && appMetadata()
           && request.resource.data.androidIdHash == deviceId
           && request.resource.data.androidIdHash == resource.data.androidIdHash
           && updateTimestamps();
       }
+    }
+
+    // Broadcast history is intentionally public and read-only to clients.
+    // Checker/Admin SDK writes bypass these rules; app clients cannot publish
+    // or alter history records.
+    match /notification_history/{appId}/items/{notificationId} {
+      allow get, list: if appId in ['noticeboardv2', 'placementv2'];
+      allow create, update, delete: if false;
+    }
+
+    // Targeted notifications are private to the Firebase Auth UID that owns
+    // the path. Service-side senders write these records with Admin SDK.
+    match /notification_targets/{uid}/items/{notificationId} {
+      allow get, list: if request.auth != null && request.auth.uid == uid;
+      allow create, update, delete: if false;
+    }
+
+    // Apps may maintain only their own private installation-to-token records.
+    // Device hashes remain identifiers; they are never accepted as FCM tokens.
+    match /notification_installations/{uid} {
+      function validInstallation() {
+        return request.resource.data.keys().hasOnly([
+            'app_id', 'fcm_token', 'android_id_hash', 'updated_at'
+          ])
+          && request.resource.data.app_id in ['noticeboardv2', 'placementv2']
+          && request.resource.data.android_id_hash is string
+          && request.resource.data.android_id_hash.matches('^[a-f0-9]{64}$')
+          && request.resource.data.fcm_token is string
+          && request.resource.data.fcm_token.size() > 0
+          && request.resource.data.fcm_token.size() <= 4096
+          && request.resource.data.updated_at == request.time;
+      }
+
+      allow get, list: if request.auth != null && request.auth.uid == uid;
+      allow create: if request.auth != null
+        && request.auth.uid == uid
+        && validInstallation();
+      allow update: if request.auth != null
+        && request.auth.uid == uid
+        && validInstallation()
+        && request.resource.data.app_id == resource.data.app_id
+        && request.resource.data.android_id_hash == resource.data.android_id_hash;
+      allow delete: if request.auth != null && request.auth.uid == uid;
     }
   }
 }

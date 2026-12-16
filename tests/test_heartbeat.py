@@ -3,12 +3,40 @@
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 import unittest
+import socket
 from unittest.mock import MagicMock, patch
 
 import checker_status
+from google.api_core.exceptions import ServiceUnavailable, PermissionDenied
 
 
 class HeartbeatTests(unittest.TestCase):
+    def test_retry_delay_grows_exponentially_and_caps(self):
+        self.assertEqual(
+            [checker_status.heartbeat_retry_delay(i) for i in range(1, 8)],
+            [5, 10, 20, 40, 60, 60, 60],
+        )
+
+    def test_retry_policy_resets_after_success_and_nontransient_error(self):
+        policy = checker_status.HeartbeatRetryPolicy()
+        self.assertEqual(policy.failed(transient=True, normal_interval=30), 5)
+        self.assertEqual(policy.failed(transient=True, normal_interval=30), 10)
+        policy.succeeded()
+        self.assertEqual(policy.failed(transient=True, normal_interval=30), 5)
+        self.assertEqual(policy.failed(transient=False, normal_interval=30), 30)
+        self.assertEqual(policy.failed(transient=True, normal_interval=30), 5)
+
+    def test_only_transient_transport_failures_are_retryable(self):
+        self.assertTrue(checker_status.heartbeat_error_is_transient(
+            ServiceUnavailable("temporary Firestore outage"),
+        ))
+        self.assertTrue(checker_status.heartbeat_error_is_transient(
+            socket.gaierror("temporary DNS resolution failure"),
+        ))
+        self.assertFalse(checker_status.heartbeat_error_is_transient(
+            PermissionDenied("service account is not authorized"),
+        ))
+
     def publish(self, feeds, *, roster=None, interval=5, enabled=None, feed_intervals=None):
         now = datetime.now(timezone.utc)
         client = MagicMock()

@@ -159,7 +159,7 @@ jobs:
         run: python tools/release_baseline.py "$BASELINE" --output "$GITHUB_ENV"
       - name: Qualify ${{ matrix.scenario }}
         run: >-
-          firebase emulators:exec --project "$GCLOUD_PROJECT" --only firestore
+          firebase emulators:exec --project "$GCLOUD_PROJECT" --only firestore,auth
           --config "$GITHUB_WORKSPACE/.qualification/emulator/firebase.json"
           "python tools/qualify_release.py ${{ matrix.scenario }}"
       - name: Upload ${{ matrix.scenario }} artifacts
