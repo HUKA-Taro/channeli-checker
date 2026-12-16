@@ -1,18 +1,21 @@
 """Private Firestore mailbox for on-demand checker health checks."""
 
 import argparse
+import errno
 from datetime import datetime, timedelta, timezone
 import json
 import logging
 import math
 import os
 from pathlib import Path
+import socket
 import time
 from uuid import uuid4
 
 from firebase_admin import credentials
 from google.api_core.exceptions import AlreadyExists, FailedPrecondition
 from google.cloud.firestore import Client, DELETE_FIELD, SERVER_TIMESTAMP
+from runtime_control import log_operation_error
 
 
 CONTROL_DOC = "checker_status/homelab_control"
@@ -39,6 +42,8 @@ RPC_OPTIONS = {"retry": None, "timeout": 5}
 INITIAL_MAILBOX_RETRY_SECONDS = 15
 MAX_MAILBOX_RETRY_SECONDS = 300
 MAX_TIMED_CONTROL_SECONDS = 30 * 86400
+HEARTBEAT_RETRY_BASE_SECONDS = 5
+HEARTBEAT_RETRY_MAX_SECONDS = 60
 
 
 def mailbox_ref(client, name):
@@ -154,8 +159,7 @@ def mailbox_until_available(key_path, database, stop, service):
         try:
             return mailbox(key_path, database)
         except Exception as error:
-            logging.warning("Could not initialize %s: %s; retrying in %ss",
-                            service, type(error).__name__, delay)
+            log_operation_error(f"initialize {service}", error, retry_in_seconds=delay)
             if stop.wait(delay):
                 break
             delay = min(MAX_MAILBOX_RETRY_SECONDS, delay * 2)
@@ -176,7 +180,12 @@ def publish_heartbeat(client, host_id, feed_state, *, force_offline=False, retir
     roster = client.document("checker_status/hosts")
     public = client.document("checker_status/public")
     for _ in range(3):
-        previous = roster.get(**RPC_OPTIONS)
+        try:
+            previous = roster.get(**RPC_OPTIONS)
+        except Exception as error:
+            log_operation_error("read Firestore heartbeat host roster", error,
+                                host_id=host_id)
+            raise
         entries = (previous.to_dict() or {}).get("hosts", {})
         entries = entries if isinstance(entries, dict) else {}
         # Compare against Firestore's read time to avoid host clock drift.
@@ -247,8 +256,73 @@ def publish_heartbeat(client, host_id, feed_state, *, force_offline=False, retir
         except (AlreadyExists, FailedPrecondition):
             # Another checker published first. Merge again from its revision.
             continue
-    logging.warning("Heartbeat contention; will retry on the next cycle")
+        except Exception as error:
+            log_operation_error("commit Firestore heartbeat batch", error,
+                                host_id=host_id)
+            raise
     return False
+
+
+def heartbeat_error_is_transient(error):
+    """Retry network and temporary Google API failures, not auth/config errors."""
+    transient_names = {
+        "Aborted", "DeadlineExceeded", "InternalServerError", "ServiceUnavailable",
+        "TooManyRequests", "TransportError", "Unavailable", "ResourceExhausted",
+    }
+    transient_codes = {
+        "ABORTED", "DEADLINE_EXCEEDED", "INTERNAL", "RESOURCE_EXHAUSTED",
+        "UNAVAILABLE", "UNKNOWN",
+    }
+    pending, seen = [error], set()
+    while pending:
+        current = pending.pop()
+        if current is None or id(current) in seen:
+            continue
+        seen.add(id(current))
+        if isinstance(current, (TimeoutError, ConnectionError, socket.timeout, socket.gaierror)):
+            return True
+        if isinstance(current, OSError) and current.errno in {
+            errno.ETIMEDOUT, errno.ECONNRESET, errno.ECONNREFUSED,
+            errno.ENETUNREACH, errno.EHOSTUNREACH, errno.EPIPE,
+        }:
+            return True
+        if type(current).__name__ in transient_names:
+            return True
+        code = getattr(current, "code", None)
+        if callable(code):
+            try:
+                code = code()
+            except Exception:
+                code = None
+        if code is not None and any(value in str(code).upper() for value in transient_codes):
+            return True
+        pending.extend((getattr(current, "__cause__", None),
+                        getattr(current, "__context__", None)))
+    return False
+
+
+def heartbeat_retry_delay(failure_count):
+    """Return capped 5, 10, 20, 40, 60 second recovery delays."""
+    exponent = max(0, min(int(failure_count) - 1, 30))
+    return min(HEARTBEAT_RETRY_MAX_SECONDS,
+               HEARTBEAT_RETRY_BASE_SECONDS * (2 ** exponent))
+
+
+class HeartbeatRetryPolicy:
+    """Track bounded retry delays independently for publishing and retirement."""
+
+    def __init__(self):
+        self.failures = 0
+
+    def failed(self, *, transient, normal_interval):
+        if not transient:
+            self.failures = 0
+            return normal_interval
+        self.failures += 1
+        return heartbeat_retry_delay(self.failures)
+
+    def succeeded(self):
+        self.failures = 0
 
 
 def publish_app_versions(key_path, database, stop):
@@ -292,8 +366,8 @@ def publish_app_versions(key_path, database, stop):
             try:
                 defer = publish_versions(client) or 0
             except Exception as error:
-                logging.exception("Version publisher cycle failed; retrying after its configured interval (%s)",
-                                  type(error).__name__)
+                log_operation_error("app version publisher cycle", error,
+                                    retry_in_seconds=interval)
                 defer = 0
             rate_limit_until = time.time() + defer if defer else 0
             write_json("app-version-schedule.json", {
@@ -321,6 +395,9 @@ def respond(key_path, database, snapshot, stop, homelab=None):
     previous_heartbeat_enabled = None
     previous_mailboxes_enabled = None
     offline_published = False
+    heartbeat_retry = HeartbeatRetryPolicy()
+    retirement_retry = HeartbeatRetryPolicy()
+    next_retirement = 0
     while not stop.is_set():
         services = service_config()
         now = time.monotonic()
@@ -341,23 +418,71 @@ def respond(key_path, database, snapshot, stop, homelab=None):
             if previous_heartbeat_enabled is False:
                 next_heartbeat = now
             offline_published = False
+            retirement_retry.succeeded()
+            next_retirement = 0
             if now >= next_heartbeat:
                 next_heartbeat = now + heartbeat_interval
                 last_heartbeat = now
+                attempt_started = time.monotonic()
                 try:
                     state = json.loads(snapshot.data or b'{"feeds": {}}')
                     if publish_heartbeat(client, host_id, state["feeds"]):
                         from runtime_control import write_json
                         write_json("firestore-heartbeat.json", {"pid": os.getpid(), "at": time.time()})
+                        heartbeat_retry.succeeded()
+                    else:
+                        delay = heartbeat_retry.failed(
+                            transient=True, normal_interval=heartbeat_interval,
+                        )
+                        next_heartbeat = time.monotonic() + delay
+                        log_operation_error(
+                            "publish Firestore heartbeat", RuntimeError("heartbeat write contention"),
+                            attempt=heartbeat_retry.failures, retry_in_seconds=delay,
+                            elapsed_seconds=round(time.monotonic() - attempt_started, 3),
+                        )
                 except Exception as error:
-                    logging.warning("Public heartbeat unavailable: %s", type(error).__name__)
-        elif not offline_published:
+                    transient = heartbeat_error_is_transient(error)
+                    delay = heartbeat_retry.failed(
+                        transient=transient, normal_interval=heartbeat_interval,
+                    )
+                    next_heartbeat = time.monotonic() + delay
+                    log_operation_error(
+                        "publish Firestore heartbeat", error,
+                        attempt=heartbeat_retry.failures or 1,
+                        retryable=transient,
+                        retry_in_seconds=delay,
+                        elapsed_seconds=round(time.monotonic() - attempt_started, 3),
+                    )
+        elif not offline_published and now >= next_retirement:
             try:
                 offline_published = publish_heartbeat(
                     client, host_id, {}, force_offline=True, retire=True,
                 )
+                if offline_published:
+                    retirement_retry.succeeded()
+                    next_retirement = 0
+                else:
+                    delay = retirement_retry.failed(
+                        transient=True, normal_interval=heartbeat_interval,
+                    )
+                    next_retirement = time.monotonic() + delay
+                    log_operation_error(
+                        "retire Firestore heartbeat", RuntimeError("heartbeat retirement contention"),
+                        attempt=retirement_retry.failures, retry_in_seconds=delay,
+                    )
             except Exception as error:
-                logging.warning("Could not retire host heartbeat: %s", type(error).__name__)
+                transient = heartbeat_error_is_transient(error)
+                delay = retirement_retry.failed(
+                    transient=transient,
+                    normal_interval=HEARTBEAT_RETRY_MAX_SECONDS,
+                )
+                next_retirement = time.monotonic() + delay
+                log_operation_error(
+                    "retire Firestore heartbeat", error,
+                    attempt=retirement_retry.failures or 1,
+                    retryable=transient,
+                    retry_in_seconds=delay,
+                )
         previous_heartbeat_enabled = heartbeat_on
 
         if mailboxes_on and previous_mailboxes_enabled is False:
@@ -408,20 +533,22 @@ def respond(key_path, database, snapshot, stop, homelab=None):
                 # A newer ping replaced the one that was read.
                 pass
             except Exception as error:
-                logging.warning("Status mailbox unavailable: %s", type(error).__name__)
+                log_operation_error("read or update status mailbox", error)
             if homelab is not None:
                 try:
                     respond_to_update(client, *homelab)
                     publish_update_progress(client)
                     overview = publish_control_overview(client, overview)
                 except Exception as error:
-                    logging.warning("Could not refresh update mailbox: %s", type(error).__name__)
+                    log_operation_error("refresh update mailboxes and control overview", error)
         previous_mailboxes_enabled = mailboxes_on
         waits = [15]
         if heartbeat_on:
             waits.append(max(1, next_heartbeat - time.monotonic()))
         if mailboxes_on:
             waits.append(max(1, next_mailbox - time.monotonic()))
+        if not heartbeat_on and not offline_published:
+            waits.append(max(1, next_retirement - time.monotonic()))
         stop.wait(min(waits))
 
 
@@ -458,7 +585,7 @@ def publish_control_overview(client, previous=None):
             )
         return fields
     except Exception as error:
-        logging.warning("Control overview unavailable: %s", type(error).__name__)
+        log_operation_error("publish Home Lab control overview", error)
         return previous
 
 
@@ -497,7 +624,7 @@ def publish_update_progress(client):
         # A newer admin request won the race; the next pass will re-read it.
         pass
     except Exception as error:
-        logging.warning("Update progress mailbox unavailable: %s", type(error).__name__)
+        log_operation_error("publish update progress mailbox", error)
 
 
 def respond_to_update(client, version, commit):
@@ -548,7 +675,7 @@ def respond_to_update(client, version, commit):
     except FailedPrecondition:
         pass
     except Exception as error:
-        logging.warning("Homelab version query unavailable: %s", type(error).__name__)
+        log_operation_error("read or update Home Lab version mailbox", error)
 
 
 def format_ist(value):
@@ -735,6 +862,9 @@ def main():
                         help="Ask the Home Lab for module status, or use NAME on|off.")
     action.add_argument("--cadence", nargs="*", metavar="VALUE",
                         help="Ask the Home Lab for cadence status, or use NAME SECONDS.")
+    parser.add_argument("--format", dest="output_format", choices=("text", "json"),
+                        default="text",
+                        help="Choose text or JSON output for --power status (default: text).")
     action.add_argument("--interval", nargs="*", metavar="VALUE",
                         help="Read intervals, or set a default and/or FEED SECONDS pairs.")
     parser.add_argument("--feed", action="append",
@@ -750,6 +880,8 @@ def main():
     control_flags = sum(value is not None for value in (args.power, args.module, args.cadence))
     if control_flags > 1:
         parser.error("Use only one of --power, --module or --cadence at a time")
+    if args.output_format == "json" and args.power != "status":
+        parser.error("--format json is supported only with --power status")
     if args.power is not None:
         try:
             args.control_command = parse_control_command("power", [args.power], args.duration_seconds)

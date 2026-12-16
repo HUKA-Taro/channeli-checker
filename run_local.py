@@ -14,7 +14,10 @@ from types import SimpleNamespace
 import firebase_admin
 from firebase_admin import credentials
 
-from poller import feeds, poll_feeds, wait_for_next_poll
+from poller import (
+    configure_notification_history, feeds, notification_history_client,
+    poll_feeds, wait_for_next_poll,
+)
 from runtime_control import RUNTIME, configure_logging, feed_interval, write_json
 
 
@@ -108,6 +111,15 @@ def poll_worker(snapshot, worker_stop):
             break
 
 
+def configure_runtime_history(firebase_key, status_key, database, without_status, stop):
+    """Reuse the credential path selected by the active Checker runtime."""
+    history_key = status_key if status_key and not without_status else firebase_key
+    client = notification_history_client(history_key, database)
+    return configure_notification_history(
+        client, RUNTIME_DIR / "notification-history-outbox.json", stop,
+    )
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group(required=True)
@@ -178,6 +190,14 @@ def main():
         status_key = args.status_key
         if status_key is None and args.firebase_key:
             status_key = key_path
+        try:
+            configure_runtime_history(
+                key_path, status_key, args.status_database,
+                args.without_status, status_stop,
+            )
+        except Exception as error:
+            from runtime_control import log_operation_error
+            log_operation_error("configure Checker notification history", error)
         if status_key and not args.without_status:
             from checker_status import publish_app_versions, respond
 

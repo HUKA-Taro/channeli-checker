@@ -306,9 +306,26 @@ class ReleaseQualification(unittest.TestCase):
 
     def snapshot_contents(self):
         snapshot = self.read("poll-state.json")
-        return {feed: {field: snapshot.get("feeds", {}).get(feed, {}).get(field)
-                       for field in ("records", "url", "last_push_accepted")}
-                for feed in FEEDS}
+        result = {}
+        for feed in FEEDS:
+            saved = snapshot.get("feeds", {}).get(feed, {})
+            records = saved.get("records")
+            if isinstance(records, dict):
+                # New Checker builds backfill display labels onto existing result
+                # hashes so future removal alerts can name the removed entries.
+                # Compare stable record content here; label enrichment is an
+                # intentional snapshot migration, not data loss or a new result.
+                records = {
+                    key: ({field: value for field, value in record.items()
+                           if field != "label"} if isinstance(record, dict) else record)
+                    for key, record in records.items()
+                }
+            result[feed] = {
+                "records": records,
+                "url": saved.get("url"),
+                "last_push_accepted": saved.get("last_push_accepted"),
+            }
+        return result
 
     def ref(self, name):
         return self.client.document(f"checker_status/homelab_control/mailboxes/{name}")

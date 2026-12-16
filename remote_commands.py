@@ -97,7 +97,52 @@ def _format_power_status(data, *, now=None):
     return "\n".join(lines)
 
 
-def _request_control_status(client, ref, kind):
+def _json_timestamp(value):
+    if not isinstance(value, datetime):
+        return None
+    value = value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
+def _power_status_json(response, mailbox_data):
+    pending = bool(response.get("request_id") and
+                   response.get("request_id") != response.get("applied_request_id"))
+    last_control = mailbox_data.get("last_control")
+    modules = response["modules"]
+    resumes = response.get("module_resume_at", {})
+    resume_after = response.get("module_resume_after_seconds", {})
+    module_rows = {
+        name: {
+            "enabled": modules[name],
+            "resume_at": _json_timestamp(resumes.get(name)) if isinstance(resumes, dict) else None,
+            "resume_after_apply_seconds": (
+                resume_after.get(name) if isinstance(resume_after, dict)
+                and type(resume_after.get(name)) is int else None
+            ),
+        }
+        for name in ("mailboxes", "heartbeat", "app_versions", "checker_updates")
+    }
+    return {
+        "schema_version": 1,
+        "status_request_id": mailbox_data.get("status_response_request_id"),
+        "observed_at": _json_timestamp(mailbox_data.get("status_responded_at")),
+        "desired_state": response["desired_state"],
+        "applied_state": response["applied_state"],
+        "pending": pending,
+        "pending_command": last_control if pending and isinstance(last_control, dict) else None,
+        "power": {
+            "resume_at": _json_timestamp(response.get("resume_at")),
+            "resume_after_apply_seconds": (
+                response.get("power_resume_after_seconds")
+                if type(response.get("power_resume_after_seconds")) is int else None
+            ),
+        },
+        "modules": module_rows,
+        "cadences_seconds": response["cadences"],
+    }
+
+
+def _request_control_status(client, ref, kind, output_format="text"):
     """Ask the running supervisor for its applied power/module/cadence state."""
     options = {"timeout": 5, "retry": None}
     request_id = uuid4().hex
@@ -137,7 +182,10 @@ def _request_control_status(client, ref, kind):
                     or any(name not in response["modules"] for name in SERVICE_MODULES)
                     or any(name not in response["cadences"] for name in SERVICE_CADENCE_BOUNDS)):
                 raise ValueError("The Home Lab returned an incomplete control-status reply.")
-            print(_format_power_status(response, now=_snapshot_time(latest)))
+            if output_format == "json":
+                print(json.dumps(_power_status_json(response, data), sort_keys=True))
+            else:
+                print(_format_power_status(response, now=_snapshot_time(latest)))
             return 0
         time.sleep(2)
     raise ValueError(
@@ -146,7 +194,7 @@ def _request_control_status(client, ref, kind):
     )
 
 
-def execute_control(client, control):
+def execute_control(client, control, output_format="text"):
     """Read or update the supervisor-owned power/config document."""
     from checker_status import mailbox_ref
     options = {"timeout": 5, "retry": None}
@@ -155,7 +203,7 @@ def execute_control(client, control):
 
     if ((kind == "power" and control["action"] == "status")
             or control.get("action") == "list"):
-        return _request_control_status(client, ref, kind)
+        return _request_control_status(client, ref, kind, output_format)
 
     for _ in range(3):
         snapshot = ref.get(**options)
@@ -227,7 +275,7 @@ def execute_control(client, control):
 def execute(client, args):
     control = getattr(args, "control_command", None)
     if control is not None:
-        return execute_control(client, control)
+        return execute_control(client, control, getattr(args, "output_format", "text"))
     options = {"timeout": 5, "retry": None}
     request_id = uuid4().hex
     command = {"request_id": request_id, "state": "pending", "requested_at": SERVER_TIMESTAMP}

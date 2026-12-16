@@ -12,9 +12,11 @@ This guide starts with the big picture, then explains how to run Checker, how it
 | Placement | Company-wise placement results | Placement V2 placement alerts |
 | Internship | Company-wise internship results | Placement V2 internship alerts |
 
-Checker reads feed data from a machine that can reach the IIT Roorkee Channel i service. It remembers the last successful result, compares later results with it, and sends Firebase Cloud Messaging (FCM) notifications for changes. It does not monitor deadlines.
+Checker reads feed data from a machine that can reach the IIT Roorkee Channel i service. It remembers the last successful result, compares later results with it, and sends Firebase Cloud Messaging (FCM) notifications for feed changes. Placement and Internship company-index changes include additions, updates, and removals. Noticeboard alerts for new or updated notices. Checker does not monitor deadlines.
 
 On startup, an instance quietly refreshes its baseline before sending change notifications. That prevents a backlog of changes collected while Checker was stopped from appearing as a burst of “new” notifications. Later successful polls are compared with the saved snapshot. A failed request retains the last good snapshot and retries with backoff.
+
+Accepted feed notifications are also queued to the Firestore broadcast history so the apps can show recent notifications after they are opened. Checker retains up to 100 records per app for seven days, with active admin pins protected within the same limit. History writes retry separately from feed polling; a Firestore history problem does not delay an already accepted FCM notification.
 
 ## Choose how to run it
 
@@ -166,6 +168,7 @@ The important Firestore paths are:
 | `checker_status/public` | App-readable combined Checker availability, feed status, last publish time (`updated_at`), and current aggregate expiry (`expires_at`). |
 | `checker_status/hosts` | Individual running Checker host records and per-host expiry. |
 | `checker_status/homelab_control` | Managed Home Lab overview and named control mailboxes. |
+| `notification_history/{noticeboardv2\|placementv2}/items` | Broadcast history for feed notifications, readable by the apps and read-only to clients. Checker, Admin Tools, and Azure write records; history is capped at 100 records per app with seven-day expiry. |
 | `app_versions/noticeboardv2` | Minimum Noticeboard app version/build policy. |
 | `app_versions/placementv2` | Minimum Placement app version/build policy. |
 | `noticeboard_devices`, `placement_devices` | App device records; these are owned by the apps and their rules. |
@@ -174,7 +177,7 @@ The Home Lab overview records high-level runtime and bootstrap versions, worker 
 
 `checker_status/public.expires_at` is the latest expiry among currently valid Home Lab hosts. Each host expires after at least 90 seconds or three heartbeat intervals, whichever is longer. Apps can use this shared deadline instead of assuming a fixed heartbeat interval; `updated_at` remains the time the aggregate status was last published.
 
-The Home Lab uses a Firebase Admin service-account identity. Admin SDK Firestore calls are authorized through Google Cloud IAM and bypass Firestore Security Rules. The mobile apps use Firestore rules. The `firestore.status.rules` file and `firebase.status.config` describe the Checker status database configuration; review the intended database and permissions before deploying rule changes. Do not put credentials in this repository. Remote administration uses a separate private laptop credential with access to the named mailboxes; never share or commit that key either.
+The Home Lab uses a Firebase Admin service-account identity. Admin SDK Firestore calls are authorized through Google Cloud IAM and bypass Firestore Security Rules. The Azure outage monitor also has a separate service account with database-scoped Firestore access for broadcast history. The mobile apps use Firestore rules. The `firestore.status.rules`, `firestore.status.indexes.json`, and `firebase.status.config` files describe the Checker status database configuration; review the intended database and permissions before deploying rule changes. Do not put credentials in this repository. Remote administration uses a separate private laptop credential with access to the named mailboxes; never share or commit that key either.
 
 Status publishing and feed polling are separate functions. A temporary Firestore problem can make health or remote control unavailable while feed polling continues.
 

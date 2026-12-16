@@ -3,6 +3,7 @@
 *.pyc
 *.zip
 *.json
+!firestore.status.indexes.json
 .coverage
 .coverage.*
 coverage.xml

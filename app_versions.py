@@ -1,7 +1,7 @@
 """Publish Android version policies from stable GitHub releases."""
 import json
 import logging
-from runtime_control import audit_event, metric
+from runtime_control import audit_event, log_operation_error, metric
 import re
 from email.utils import parsedate_to_datetime
 from urllib.error import HTTPError
@@ -133,8 +133,9 @@ def publish_versions(client):
         except HTTPError as error:
             metric("app_versions", "failures")
             delay = github_retry_delay(error)
-            logging.warning("Could not publish %s version policy: HTTP %s",
-                            app, error.code)
+            log_operation_error("publish app version policy", error, app=app,
+                                http_status=error.code,
+                                retry_after_seconds=delay)
             if delay:
                 metric("app_versions", "rate_limited")
             audit_event(
@@ -146,8 +147,7 @@ def publish_versions(client):
                 return delay
         except Exception as error:
             metric("app_versions", "failures")
-            logging.warning("Could not publish %s version policy: %s",
-                            app, type(error).__name__)
+            log_operation_error("publish app version policy", error, app=app)
             audit_event("app_version_check", app=app, result="failed",
                         error_type=type(error).__name__)
     return 0

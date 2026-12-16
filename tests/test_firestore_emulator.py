@@ -14,6 +14,7 @@ from google.cloud.firestore import Client, SERVER_TIMESTAMP
 from google.oauth2 import service_account
 
 import checker_status
+import poller
 import runtime_control
 import remote_commands
 import runtime_supervisor
@@ -22,6 +23,7 @@ import runtime_supervisor
 PROJECT = "demo-checker-ci"
 DATABASE = "checker-status"
 EMULATOR_HOST = os.environ.get("FIRESTORE_EMULATOR_HOST")
+AUTH_EMULATOR_HOST = os.environ.get("FIREBASE_AUTH_EMULATOR_HOST")
 
 
 @unittest.skipUnless(EMULATOR_HOST, "Requires the dedicated Firestore emulator CI job")
@@ -279,6 +281,7 @@ class FirestoreEmulatorIntegrationTests(unittest.TestCase):
         try:
             with tempfile.TemporaryDirectory() as directory, \
                     patch.object(runtime_control, "RUNTIME", Path(directory)), \
+                    patch.object(runtime_supervisor, "audit_event"), \
                     patch("checker_status.mailbox", return_value=(self.client, object())), \
                     patch("checker_status.mailbox_ref", return_value=power_ref), \
                     patch("sys.stdout"):
@@ -337,6 +340,210 @@ class FirestoreEmulatorIntegrationTests(unittest.TestCase):
         )
         self.assertEqual(
             requests.get(f"{self.rest_root}/noticeboard_devices/23118001_test", timeout=5).status_code,
+            403,
+        )
+
+    def test_device_registry_accepts_optional_app_metadata_and_rejects_invalid_values(self):
+        def create_registry_record(account_id, *, version, build, device_hash=None):
+            collection = "noticeboard_devices"
+            document_id = account_id
+            if device_hash is not None:
+                collection = f"{collection}/{account_id}/devices"
+                document_id = device_hash
+            fields = {
+                "name": {"stringValue": "Test Student"},
+                "enrollmentNumber": {"stringValue": account_id[:8]},
+                "appVersion": {"stringValue": version},
+                "buildNumber": {"integerValue": str(build)},
+            }
+            if device_hash is not None:
+                fields["androidIdHash"] = {"stringValue": device_hash}
+            document = (
+                f"projects/{PROJECT}/databases/{DATABASE}/documents/"
+                f"{collection}/{document_id}"
+            )
+            return requests.post(
+                f"{self.rest_root}:commit",
+                json={"writes": [{
+                    "update": {"name": document, "fields": fields},
+                    "updateTransforms": [
+                        {"fieldPath": "firstSeenAt", "setToServerValue": "REQUEST_TIME"},
+                        {"fieldPath": "lastSeenAt", "setToServerValue": "REQUEST_TIME"},
+                    ],
+                    "currentDocument": {"exists": False},
+                }]},
+                timeout=5,
+            )
+
+        self.assertEqual(
+            create_registry_record("23118001_Test", version="2.2.0", build=19).status_code,
+            200,
+        )
+        self.assertEqual(
+            create_registry_record(
+                "23118002_Test", version="2.2", build=19,
+            ).status_code,
+            403,
+        )
+        self.assertEqual(
+            create_registry_record(
+                "23118003_Test", version="2.2.0", build=0,
+                device_hash="a" * 64,
+            ).status_code,
+            403,
+        )
+
+    def test_notification_history_and_installation_rules(self):
+        notification_id = f"rules-{uuid4().hex}"
+        uid = f"rules-user-{uuid4().hex}"
+        history_ref = self.client.document(
+            f"notification_history/noticeboardv2/items/{notification_id}"
+        )
+        target_ref = self.client.document(
+            f"notification_targets/{uid}/items/{notification_id}"
+        )
+        installation_ref = self.client.document(f"notification_installations/{uid}")
+        self.addCleanup(history_ref.delete)
+        self.addCleanup(target_ref.delete)
+        self.addCleanup(installation_ref.delete)
+        history_ref.set({
+            "schema_version": 1, "title": "Test", "body": "Broadcast",
+            "feed": "notices", "source": "checker", "created_at": SERVER_TIMESTAMP,
+            "history_expires_at": datetime.now(timezone.utc) + timedelta(days=7),
+            "pinned": False, "pin_expires_at": None,
+        })
+        target_ref.set({
+            "schema_version": 1, "title": "Private", "body": "Targeted",
+            "feed": "notices", "source": "admin", "created_at": SERVER_TIMESTAMP,
+            "history_expires_at": datetime.now(timezone.utc) + timedelta(days=7),
+            "pinned": False, "pin_expires_at": None,
+        })
+        installation_ref.set({
+            "app_id": "noticeboardv2", "fcm_token": "emulator-token",
+            "android_id_hash": "d" * 64, "updated_at": SERVER_TIMESTAMP,
+        })
+
+        history_path = f"{self.rest_root}/notification_history/noticeboardv2/items/{notification_id}"
+        target_path = f"{self.rest_root}/notification_targets/{uid}/items/{notification_id}"
+        installation_path = f"{self.rest_root}/notification_installations/{uid}"
+        self.assertEqual(requests.get(history_path, timeout=5).status_code, 200)
+        self.assertEqual(requests.get(target_path, timeout=5).status_code, 403)
+        self.assertEqual(requests.get(installation_path, timeout=5).status_code, 403)
+        self.assertEqual(
+            requests.get(f"{self.rest_root}/notification_history/unknown_app/items/{notification_id}",
+                         timeout=5).status_code,
+            403,
+        )
+        self.assertEqual(
+            requests.patch(
+                history_path,
+                json={"fields": {"title": {"stringValue": "Client edit"}}},
+                timeout=5,
+            ).status_code,
+            403,
+        )
+
+    def test_checker_history_writer_persists_a_stable_emulator_record(self):
+        notification_id = f"checker-history-{uuid4().hex}"
+        app_id = "noticeboardv2"
+        ref = self.client.document(
+            f"notification_history/{app_id}/items/{notification_id}"
+        )
+        self.addCleanup(ref.delete)
+        poller._write_broadcast_history(self.client, {
+            "id": notification_id,
+            "app_id": app_id,
+            "feed": "notices",
+            "title": "Checker history test",
+            "body": "Saved after FCM acceptance",
+        })
+        saved = ref.get(timeout=5).to_dict()
+        self.assertEqual(saved["title"], "Checker history test")
+        self.assertEqual(saved["feed"], "notices")
+        self.assertEqual(saved["source"], "checker")
+        self.assertIsInstance(saved["created_at"], datetime)
+        self.assertEqual(
+            saved["history_expires_at"],
+            saved["created_at"] + timedelta(days=7),
+        )
+        self.assertEqual(
+            requests.post(
+                f"{self.rest_root}/notification_history/noticeboardv2/items",
+                json={"fields": {"title": {"stringValue": "Client create"}}},
+                timeout=5,
+            ).status_code,
+            403,
+        )
+
+    @unittest.skipUnless(AUTH_EMULATOR_HOST, "Requires the disposable Auth emulator")
+    def test_authenticated_clients_cannot_write_public_history_and_private_reads_are_uid_scoped(self):
+        auth_response = requests.post(
+            f"http://{AUTH_EMULATOR_HOST}/identitytoolkit.googleapis.com/v1/accounts:signUp",
+            params={"key": "emulator-test-key"},
+            json={"returnSecureToken": True},
+            timeout=5,
+        )
+        self.assertEqual(auth_response.status_code, 200, auth_response.text)
+        authentication = auth_response.json()
+        uid = authentication["localId"]
+        headers = {"Authorization": f"Bearer {authentication['idToken']}"}
+        private_id = uuid4().hex
+        target_ref = self.client.document(f"notification_targets/{uid}/items/{private_id}")
+        other_target_ref = self.client.document(
+            f"notification_targets/other-{uid}/items/{private_id}"
+        )
+        installation_ref = self.client.document(f"notification_installations/{uid}")
+        other_installation_ref = self.client.document(
+            f"notification_installations/other-{uid}"
+        )
+        self.addCleanup(target_ref.delete)
+        self.addCleanup(other_target_ref.delete)
+        self.addCleanup(installation_ref.delete)
+        self.addCleanup(other_installation_ref.delete)
+        target_ref.set({"title": "Private target"})
+        other_target_ref.set({"title": "Another user's target"})
+        installation_ref.set({"app_id": "noticeboardv2", "fcm_token": "own-token"})
+        other_installation_ref.set({"app_id": "noticeboardv2", "fcm_token": "other-token"})
+
+        self.assertEqual(requests.get(
+            f"{self.rest_root}/notification_targets/{uid}/items/{private_id}",
+            headers=headers, timeout=5,
+        ).status_code, 200)
+        self.assertEqual(requests.get(
+            f"{self.rest_root}/notification_targets/other-{uid}/items/{private_id}",
+            headers=headers, timeout=5,
+        ).status_code, 403)
+        self.assertEqual(requests.get(
+            f"{self.rest_root}/notification_installations/{uid}",
+            headers=headers, timeout=5,
+        ).status_code, 200)
+        self.assertEqual(requests.get(
+            f"{self.rest_root}/notification_installations/other-{uid}",
+            headers=headers, timeout=5,
+        ).status_code, 403)
+
+        public_ref = self.client.document(
+            f"notification_history/noticeboardv2/items/{private_id}"
+        )
+        self.addCleanup(public_ref.delete)
+        public_ref.set({"title": "Broadcast"})
+        public_path = f"{self.rest_root}/notification_history/noticeboardv2/items/{private_id}"
+        self.assertEqual(requests.get(public_path, headers=headers, timeout=5).status_code, 200)
+        self.assertEqual(requests.patch(
+            public_path, headers=headers,
+            json={"fields": {"title": {"stringValue": "Client edit"}}}, timeout=5,
+        ).status_code, 403)
+        self.assertEqual(requests.post(
+            f"{self.rest_root}/notification_history/noticeboardv2/items",
+            headers=headers,
+            json={"fields": {"title": {"stringValue": "Client create"}}}, timeout=5,
+        ).status_code, 403)
+        self.assertEqual(
+            requests.post(
+                f"{self.rest_root}/notification_installations",
+                json={"fields": {"app_id": {"stringValue": "noticeboardv2"}}},
+                timeout=5,
+            ).status_code,
             403,
         )
 

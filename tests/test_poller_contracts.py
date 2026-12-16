@@ -2,15 +2,155 @@
 from datetime import datetime, timedelta, timezone
 import itertools
 import json
+import tempfile
+import threading
 import unittest
-from unittest.mock import patch
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
+from google.api_core.exceptions import AlreadyExists
 from firebase_admin import messaging
 import poller
 from run_local import Snapshot
 
 
 class PollerContractTests(unittest.TestCase):
+    def test_history_client_uses_the_checker_key_and_selected_database(self):
+        credential = SimpleNamespace(
+            project_id="placement-apps",
+            get_credential=lambda: "disposable-credential",
+        )
+        with patch.object(poller.credentials, "Certificate", return_value=credential) as certificate, \
+                patch.object(poller, "Client", return_value="history-client") as client:
+            result = poller.notification_history_client(Path("checker-key.json"), "checker-status")
+        self.assertEqual(result, "history-client")
+        certificate.assert_called_once_with("checker-key.json")
+        client.assert_called_once_with(
+            project="placement-apps", credentials="disposable-credential",
+            database="checker-status",
+        )
+
+    def test_outbox_write_uses_a_stable_document_and_seven_day_server_expiry(self):
+        created = datetime(2026, 12, 15, tzinfo=timezone.utc)
+        document = Mock()
+        items = Mock()
+        items.document.return_value = document
+        items.stream.return_value = []
+        client = Mock()
+        client.collection.return_value.document.return_value.collection.return_value = items
+        client.batch.return_value = Mock()
+        item = {
+            "id": "stable-id", "app_id": "noticeboardv2", "feed": "notices",
+            "title": "Title", "body": "Body",
+        }
+        with patch.object(poller, "now", return_value=created):
+            poller._write_broadcast_history(client, item)
+        items.document.assert_called_once_with("stable-id")
+        document.create.assert_called_once()
+        self.assertEqual(
+            document.create.call_args.args[0]["history_expires_at"],
+            created + timedelta(days=7),
+        )
+
+    def test_history_retry_does_not_overwrite_admin_pin(self):
+        items = Mock()
+        document = items.document.return_value
+        client = Mock()
+        client.collection.return_value.document.return_value.collection.return_value = items
+        document.create.side_effect = AlreadyExists("already written")
+        item = {
+            "id": "stable-id", "app_id": "placementv2", "feed": "placement_company",
+            "title": "Title", "body": "Body",
+        }
+        with patch.object(poller, "prune_notification_history"):
+            poller._write_broadcast_history(client, item)
+        document.create.assert_called_once()
+        document.set.assert_not_called()
+
+    def test_history_outbox_persists_accepted_pushes_and_reloads_after_restart(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "notification-history-outbox.json"
+            first = poller.NotificationHistoryOutbox(object(), path, threading.Event())
+            self.assertTrue(first.enqueue("Title", "Body", "notices"))
+            saved = json.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual(len(saved), 1)
+            self.assertEqual(saved[0]["app_id"], "noticeboardv2")
+
+            restarted = poller.NotificationHistoryOutbox(object(), path, threading.Event())
+            self.assertEqual(restarted.pending, saved)
+
+    def test_history_outbox_does_not_write_firestore_from_the_feed_thread(self):
+        with tempfile.TemporaryDirectory() as directory:
+            client = Mock()
+            outbox = poller.NotificationHistoryOutbox(
+                client, Path(directory) / "pending.json", threading.Event(),
+            )
+            self.assertTrue(outbox.enqueue("Title", "Body", "placement_company"))
+            client.collection.assert_not_called()
+            self.assertTrue((Path(directory) / "pending.json").is_file())
+
+    def test_notification_history_schema_is_broadcast_only_and_expires_after_seven_days(self):
+        current = datetime(2026, 12, 12, tzinfo=timezone.utc)
+        with patch.object(poller, "now", return_value=current):
+            document = poller.notification_history_document("Title", "Body", "notices")
+        self.assertEqual(document["schema_version"], 1)
+        self.assertEqual(document["title"], "Title")
+        self.assertEqual(document["body"], "Body")
+        self.assertEqual(document["feed"], "notices")
+        self.assertEqual(document["source"], "checker")
+        self.assertEqual(document["history_expires_at"], current + timedelta(days=7))
+        self.assertFalse(document["pinned"])
+        self.assertIsNone(document["pin_expires_at"])
+        with self.assertRaises(ValueError):
+            poller.notification_history_document("Title", "Body", "unknown")
+
+    def test_history_is_recorded_only_after_fcm_acceptance(self):
+        with patch.object(poller.firebase_admin, "get_app"), \
+                patch.object(poller.messaging, "send", return_value="accepted") as send, \
+                patch.object(poller, "record_broadcast_history") as history:
+            result = poller.send_push("topic", "Title", "Body", {}, feed="notices")
+        self.assertEqual(result, "accepted")
+        send.assert_called_once()
+        history.assert_called_once_with("Title", "Body", "notices")
+
+        with patch.object(poller.firebase_admin, "get_app"), \
+                patch.object(poller.messaging, "send", side_effect=RuntimeError("rejected")), \
+                patch.object(poller, "record_broadcast_history") as history:
+            with self.assertRaises(RuntimeError):
+                poller.send_push("topic", "Title", "Body", {}, feed="notices")
+        history.assert_not_called()
+
+    def test_history_retention_keeps_live_pins_and_caps_recent_records(self):
+        current = datetime(2026, 12, 12, tzinfo=timezone.utc)
+        records = []
+        for index in range(105):
+            created = current - timedelta(minutes=index)
+            records.append((f"recent-{index}", {
+                "created_at": created,
+                "history_expires_at": current + timedelta(days=7),
+                "pinned": False,
+            }))
+        records.extend([
+            ("active-pin", {
+                "created_at": current - timedelta(days=20),
+                "history_expires_at": current - timedelta(days=13),
+                "pinned": True,
+                "pin_expires_at": current + timedelta(days=10),
+            }),
+            ("expired", {
+                "created_at": current - timedelta(days=9),
+                "history_expires_at": current - timedelta(days=2),
+                "pinned": False,
+            }),
+        ])
+        kept = poller.notification_history_retention_ids(records, current=current)
+        self.assertEqual(len(kept), 100)
+        self.assertIn("active-pin", kept)
+        self.assertNotIn("expired", kept)
+        self.assertIn("recent-0", kept)
+        self.assertNotIn("recent-104", kept)
+
     def test_valid_json_error_shapes_preserve_notice_snapshot(self):
         feed = poller.feeds()["notices"]
         for payload in ({}, {"error": "temporary error"}, {"results": {}}, None, []):
@@ -200,6 +340,7 @@ class PollerContractTests(unittest.TestCase):
             with self.subTest(feed=name), patch.object(poller, "feeds", return_value={name: feed}), \
                     patch.object(poller.firebase_admin, "get_app"), \
                     patch.object(poller.messaging, "send", return_value="test-message") as send, \
+                    patch.object(poller, "record_broadcast_history") as history, \
                     patch.object(poller.requests, "get") as get:
                 blob = Snapshot()
                 get.return_value = self.response(self.payload(feed))
@@ -223,14 +364,88 @@ class PollerContractTests(unittest.TestCase):
                 self.assertEqual(message["android"]["priority"], "high")
                 self.assertTrue(all(isinstance(value, str) for value in message["data"].values()))
                 self.assertLessEqual(len(message["notification"]["body"]), 500)
+                history.assert_called_once_with(
+                    message["notification"]["title"], message["notification"]["body"], name,
+                )
                 poller.poll_feeds(blob)
                 self.assertEqual(send.call_count, 1)
 
-                # Removal/empty response becomes the new snapshot without a new-item alert.
+                # Noticeboard keeps its page-one behavior. Result indexes are
+                # full lists, so removals are reported for company results.
                 get.return_value = self.response({"results": []} if feed["kind"] == "notice" else [])
                 poller.poll_feeds(blob)
-                self.assertEqual(send.call_count, 1)
+                if feed["kind"] == "notice":
+                    self.assertEqual(send.call_count, 1)
+                    self.assertEqual(messaging._MessagingService.encode_message(
+                        send.call_args.args[0])["notification"]["body"], "Notice 2")
+                else:
+                    self.assertEqual(send.call_count, 2)
+                    removal = messaging._MessagingService.encode_message(send.call_args.args[0])
+                    self.assertEqual(removal["data"]["count"], "1")
+                    self.assertIn("1 removed", removal["notification"]["body"])
                 self.assertEqual(json.loads(blob.data)["feeds"][name]["records"], {})
+
+    def test_company_result_removals_are_reported_with_saved_labels(self):
+        old_results = {"c1": {"hash": "old-1", "label": "Deleted company"},
+                       "c2": {"hash": "old-2", "label": "Still there"}}
+        records, changes, removed = poller.result_diff(old_results, [{"companyId": "c2", "companyName": "Changed company"}], "company")
+        self.assertIn("c2", records)
+        self.assertEqual(changes, [{"kind": "updated", "label": "Changed company"}])
+        self.assertEqual(removed, [{"kind": "removed", "label": "Deleted company"}])
+
+    def test_removed_legacy_records_without_labels_report_a_count(self):
+        _records, _changes, removed = poller.result_diff(
+            {"old-id": {"hash": "old"}}, [], "company",
+        )
+        self.assertEqual(removed, [{"kind": "removed", "label": ""}])
+        body = poller.change_notification_body("Placement company results", [], removed)
+        self.assertIn("1 removed", body)
+        self.assertIn("names are unavailable", body)
+
+    def test_failed_result_deletion_alert_keeps_the_last_good_snapshot(self):
+        feed = poller.feeds()["placement_company"]
+        previous = {
+            "url": feed["url"], "checked_at": datetime.now(timezone.utc).isoformat(),
+            "etag": None, "retry_count": 0,
+            "records": {"company-1": {"hash": "saved", "label": "Removed company"}},
+        }
+        blob = Snapshot()
+        blob.upload_blob(json.dumps({"feeds": {"placement_company": previous}}), overwrite=True)
+        response = self.response([])
+        with patch.object(poller, "feeds", return_value={"placement_company": feed}), \
+                patch.object(poller.requests, "get", return_value=response), \
+                patch.object(poller, "send_push", side_effect=RuntimeError("temporary FCM failure")):
+            poller.poll_feeds(blob)
+        saved = json.loads(blob.data)["feeds"]["placement_company"]
+        self.assertEqual(saved["records"], previous["records"])
+        self.assertEqual(saved["retry_count"], 1)
+        self.assertIn("retry_until", saved)
+
+    def test_many_change_summary_lists_names_until_safe_fcm_topic_budget(self):
+        changes = [{"kind": "updated", "label": f"Company {index:02d}"} for index in range(15)]
+        body = poller.change_notification_body("Placement company results", changes, [])
+        self.assertIn("15 updated", body)
+        for index in range(15):
+            self.assertIn(f"Company {index:02d}", body)
+        with patch.object(poller.firebase_admin, "get_app"), \
+                patch.object(poller.messaging, "send") as send:
+            poller.send_push("placement_v2_alerts", "Placement results updated", body,
+                             {"type": "placement_result_update", "feed": "placement_company", "count": 15})
+        payload = messaging._MessagingService.encode_message(send.call_args.args[0])
+        self.assertLessEqual(len(json.dumps(payload, ensure_ascii=False).encode("utf-8")), 2048)
+
+    def test_two_hundred_word_notification_is_preserved_by_fcm_history_and_outbox(self):
+        body = " ".join(f"word{index:03d}" for index in range(200))
+        with patch.object(poller.firebase_admin, "get_app"), \
+                patch.object(poller.messaging, "send") as send, \
+                patch.object(poller, "record_broadcast_history") as history:
+            poller.send_push("noticeboard_v2_alerts", "Long diagnostic", body,
+                             {"type": "notice_update", "count": 200}, feed="notices")
+        payload = messaging._MessagingService.encode_message(send.call_args.args[0])
+        self.assertEqual(payload["notification"]["body"], body)
+        self.assertLessEqual(len(json.dumps(payload, ensure_ascii=False).encode("utf-8")), 2048)
+        self.assertEqual(history.call_args.args[1], body)
+        self.assertEqual(len(body.split()), 200)
 
     def test_all_eight_feed_switch_combinations_request_only_enabled_feeds(self):
         feeds = poller.feeds()

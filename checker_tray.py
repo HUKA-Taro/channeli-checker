@@ -15,8 +15,10 @@ from firebase_admin import credentials
 from PIL import Image, ImageDraw
 import pystray
 
-from poller import (NOTICE_TOPIC, PLACEMENT_TOPIC, feeds, poll_feeds, send_push,
-                    wait_for_next_poll)
+from poller import (
+    NOTICE_TOPIC, PLACEMENT_TOPIC, configure_notification_history, feeds,
+    notification_history_client, poll_feeds, send_push, wait_for_next_poll,
+)
 from run_local import RUNTIME_DIR, Snapshot
 from runtime_control import configure_logging, feed_interval, settings, write_settings
 
@@ -314,6 +316,16 @@ class CheckerWindow:
         baseline_pending = set(feeds())
         status_stop = threading.Event()
         error = False
+        try:
+            history_client = notification_history_client(LOCAL_KEY, "checker-status")
+            configure_notification_history(
+                history_client,
+                RUNTIME_DIR / "notification-history-outbox.json",
+                status_stop,
+            )
+        except Exception as history_error:
+            from runtime_control import log_operation_error
+            log_operation_error("configure tray notification history", history_error)
         try:
             from checker_status import publish_app_versions, respond
 

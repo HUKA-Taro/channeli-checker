@@ -11,6 +11,7 @@ import os
 import re
 import threading
 import time
+import traceback
 import zipfile
 import io
 
@@ -42,6 +43,76 @@ FIRESTORE_TIMESTAMP_FIELDS = {
     "checked_at", "retry_until", "last_success", "last_failure",
     "last_push_accepted",
 }
+_LOG_BEARER = re.compile(r"(?i)(\bBearer\s+)[^\s,;]+")
+_LOG_SECRET_FIELD = re.compile(
+    r"(?i)(\b(?:private[_-]?key|access[_-]?token|refresh[_-]?token|api[_-]?key|password|secret)\b\s*[:=]\s*)[^\s,;&]+"
+)
+_LOG_URL_QUERY = re.compile(r"([?&][^=&#\s]+=)[^&#\s]+")
+_LOG_ERROR_WINDOW_SECONDS = 60
+_LOG_ERROR_LOCK = threading.Lock()
+_LOG_ERROR_STATE = {}
+
+
+def _safe_log_text(value, limit=600):
+    text = str(value).replace("\r", " ").replace("\n", " ")
+    text = _LOG_BEARER.sub(r"\1[REDACTED]", text)
+    text = _LOG_SECRET_FIELD.sub(r"\1[REDACTED]", text)
+    text = _LOG_URL_QUERY.sub(r"\1[REDACTED]", text)
+    return text[:limit] + ("…" if len(text) > limit else "")
+
+
+def log_operation_error(operation, error, *, level=logging.WARNING, **context):
+    """Log useful failure details without logging request payloads or credentials."""
+    safe_operation = _safe_log_text(operation, 100)
+    safe_message = _safe_log_text(error)
+    details = [
+        f"operation={safe_operation}",
+        f"error_type={type(error).__name__}",
+    ]
+    rpc_values = []
+    for field in ("code", "details"):
+        value = getattr(error, field, None)
+        if callable(value):
+            try:
+                value = value()
+            except Exception:
+                value = None
+        if value not in (None, ""):
+            rpc_values.append((field, _safe_log_text(value, 200)))
+            details.append(f"rpc_{field}={_safe_log_text(value, 200)}")
+    safe_context = tuple(sorted(
+        (_safe_log_text(name, 50), _safe_log_text(value, 200))
+        for name, value in context.items() if value is not None
+    ))
+    signature = (safe_operation, type(error).__name__, tuple(rpc_values), safe_message, safe_context)
+    now = time.monotonic()
+    with _LOG_ERROR_LOCK:
+        previous = _LOG_ERROR_STATE.get(signature)
+        suppressed = 0
+        if previous and now - previous[0] < _LOG_ERROR_WINDOW_SECONDS:
+            _LOG_ERROR_STATE[signature] = (previous[0], previous[1] + 1)
+            return
+        if previous:
+            suppressed = previous[1]
+        _LOG_ERROR_STATE[signature] = (now, 0)
+        if len(_LOG_ERROR_STATE) > 512:
+            oldest = sorted(_LOG_ERROR_STATE.items(), key=lambda entry: entry[1][0])
+            for key, _value in oldest[:len(_LOG_ERROR_STATE) - 512]:
+                _LOG_ERROR_STATE.pop(key, None)
+    for name, value in context.items():
+        if value is not None:
+            details.append(f"{_safe_log_text(name, 50)}={_safe_log_text(value, 200)}")
+    details.append(f"message={safe_message}")
+    if suppressed:
+        details.append(f"repeats_suppressed_last_minute={suppressed}")
+    frames = traceback.extract_tb(error.__traceback__) if error.__traceback__ else ()
+    if frames:
+        stack = " <- ".join(
+            f"{Path(frame.filename).name}:{frame.lineno}:{frame.name}"
+            for frame in frames[-8:]
+        )
+        details.append(f"trace={stack}")
+    logging.log(level, "Operation error: %s", " ".join(details))
 
 
 def firestore_timestamp_fields(value, field=None):
@@ -386,9 +457,10 @@ def audit_event(event, **fields):
         _configure_audit_logging(_AUDIT_LOG_NAME)
         details = json.dumps(fields, sort_keys=True, separators=(",", ":"), default=str)
         audit.info("%s %s", event, details)
-    except Exception:
+    except Exception as error:
         # Audit output must not prevent a poll, mailbox command, or update from running.
-        logging.getLogger(__name__).exception("Could not write Checker audit event %s", event)
+        log_operation_error("write Checker audit event", error,
+                            level=logging.ERROR, event=event)
 
 
 def _archive_log_name(path, today):
@@ -421,7 +493,8 @@ def serve_commands(key_path, database, stop):
                 process_commands(client)
                 last_processed = time.monotonic()
         except Exception as error:
-            logging.warning('Remote command queue unavailable: %s', type(error).__name__)
+            log_operation_error("read remote command queue", error,
+                                retry_in_seconds=interval_seconds)
             last_processed = time.monotonic()
         remaining = max(0, interval_seconds - elapsed) if service_module_enabled("mailboxes") else 15
         stop.wait(min(15, remaining) if remaining else 0)
@@ -672,7 +745,9 @@ def process_commands(client):
             # A newer request replaced this mailbox while the older action was running.
             continue
         except Exception as error:
-            logging.warning("Remote command failed (%s)", type(error).__name__)
+            log_operation_error("execute remote mailbox command", error,
+                                mailbox=mailbox_name, action=command.get("action"),
+                                request_id=request_id)
             audit_event("remote_command_failed", mailbox=mailbox_name,
                         action=command.get("action"), request_id=request_id,
                         error_type=type(error).__name__)

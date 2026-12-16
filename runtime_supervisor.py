@@ -18,7 +18,7 @@ from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 from runtime_control import (
-    IST, RUNTIME, audit_event, cleanup_exports, configure_logging, normalize_service_config,
+    IST, RUNTIME, audit_event, cleanup_exports, configure_logging, log_operation_error, normalize_service_config,
     persistent_host_id, read_json, scheduler_interval, service_config, write_json,
     write_service_config,
 )
@@ -393,7 +393,8 @@ class PowerController:
                 **RPC_OPTIONS,
             )
         except Exception as error:
-            logging.info("Power status response deferred (%s)", type(error).__name__)
+            log_operation_error("publish live power status reply", error,
+                                level=logging.INFO)
 
     def poll(self, *, force=False):
         cadence = service_config()["cadences"]["power_mailbox"]
@@ -411,8 +412,8 @@ class PowerController:
                 POWER_MAILBOX_RETRY_BASE_SECONDS * (2 ** min(self.failures - 1, 5)),
             )
             self.next_poll = time.monotonic() + delay
-            logging.warning("Power mailbox unavailable; retaining %s mode (%s)",
-                            self.mode, type(error).__name__)
+            log_operation_error("read Home Lab power mailbox", error,
+                                applied_mode=self.mode, retry_in_seconds=delay)
             return {"transition": None, "config_changed": False}
         self.failures = 0
 
@@ -540,7 +541,8 @@ class PowerController:
                 )
             except Exception as error:
                 # A newer command wins; the next scheduled read applies it.
-                logging.info("Power mailbox acknowledgement deferred (%s)", type(error).__name__)
+                log_operation_error("acknowledge Home Lab power command", error,
+                                    level=logging.INFO)
                 self.failures += 1
                 self.next_poll = time.monotonic() + min(
                     POWER_MAILBOX_RETRY_MAX_SECONDS,
@@ -641,8 +643,8 @@ def start_log_cleanup(power, generation=None):
             else:
                 outcome["success"] = cleanup_after_resume(power, generation)
         except Exception as error:
-            logging.warning("Log cleanup failed; will retry while active (%s)",
-                            type(error).__name__)
+            log_operation_error("clean retained Checker logs", error,
+                                level=logging.WARNING)
         finally:
             outcome["completed_at"] = time.time()
 
@@ -710,6 +712,7 @@ def main():
     observed_worker_cycle = None
     offline_published = False
     next_offline_retry = 0
+    offline_publish_failures = 0
     try:
         while not stop.is_set():
             if not bootstrap_alive():
@@ -742,15 +745,33 @@ def main():
                 if (not offline_published and power.client is not None
                         and time.monotonic() >= next_offline_retry):
                     try:
-                        from checker_status import publish_heartbeat
+                        from checker_status import heartbeat_retry_delay, publish_heartbeat
                         offline_published = publish_heartbeat(
                             power.client, persistent_host_id(), {}, force_offline=True, retire=True,
                         )
+                        if offline_published:
+                            offline_publish_failures = 0
+                        else:
+                            offline_publish_failures += 1
+                            log_operation_error(
+                                "publish paused Home Lab heartbeat",
+                                RuntimeError("heartbeat retirement contention"),
+                                attempt=offline_publish_failures,
+                                retry_in_seconds=heartbeat_retry_delay(offline_publish_failures),
+                            )
                     except Exception as error:
-                        logging.warning("Could not publish paused Home Lab status: %s",
-                                        type(error).__name__)
+                        from checker_status import heartbeat_error_is_transient, heartbeat_retry_delay
+                        offline_publish_failures += 1
+                        log_operation_error(
+                            "publish paused Home Lab heartbeat", error,
+                            retryable=heartbeat_error_is_transient(error),
+                            attempt=offline_publish_failures,
+                        )
                     if not offline_published:
-                        next_offline_retry = time.monotonic() + 15
+                        from checker_status import heartbeat_retry_delay
+                        next_offline_retry = time.monotonic() + heartbeat_retry_delay(
+                            offline_publish_failures
+                        )
                 ready = read_json("supervisor-ready.json")
                 if ready.get("pid") != os.getpid() or ready.get("state") != "paused":
                     write_json("supervisor-ready.json", {
@@ -772,6 +793,7 @@ def main():
             if transition == "resumed":
                 offline_published = False
                 next_offline_retry = 0
+                offline_publish_failures = 0
                 write_json("supervisor-ready.json", {
                     "pid": os.getpid(), "worker_pid": None, "state": "starting",
                     "ready_at": time.time(),
@@ -810,8 +832,8 @@ def main():
                         cleanup_thread = start_log_cleanup(power, generation)
                         cleanup_thread_generation = cleanup_thread.cleanup_generation
                     except Exception as error:
-                        logging.warning("Could not start log cleanup (%s)",
-                                        type(error).__name__)
+                        log_operation_error("start Checker log cleanup", error,
+                                            retry_in_seconds=LOG_CLEANUP_RETRY_SECONDS)
                         next_cleanup_retry = time.monotonic() + LOG_CLEANUP_RETRY_SECONDS
 
             if worker is None or worker.poll() is not None:

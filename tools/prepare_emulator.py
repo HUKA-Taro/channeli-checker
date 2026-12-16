@@ -28,8 +28,12 @@ def prepare(directory):
     config = json.loads((root / "firebase.status.config").read_text())
     for database in config["firestore"]:
         database["rules"] = str((root / database["rules"]).resolve())
+        if database.get("indexes"):
+            database["indexes"] = str((root / database["indexes"]).resolve())
     config["emulators"] = {
-        "firestore": {"host": "127.0.0.1", "port": 8080}, "ui": {"enabled": False},
+        "firestore": {"host": "127.0.0.1", "port": 8080},
+        "auth": {"host": "127.0.0.1", "port": 9099},
+        "ui": {"enabled": False},
     }
     (directory / "firebase.json").write_text(json.dumps(config), encoding="utf-8")
     print(f"Prepared emulator-only files in {directory}")
