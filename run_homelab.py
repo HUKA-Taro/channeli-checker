@@ -1,5 +1,5 @@
 """Persistent Linux bootstrap for the managed Channel i checker."""
-
+# Force the next Checker release through the bootstrap update handoff.
 import argparse
 import fcntl
 import json
