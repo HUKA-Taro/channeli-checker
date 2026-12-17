@@ -16,7 +16,7 @@ Checker reads feed data from a machine that can reach the IIT Roorkee Channel i 
 
 On startup, an instance quietly refreshes its baseline before sending change notifications. That prevents a backlog of changes collected while Checker was stopped from appearing as a burst of “new” notifications. Later successful polls are compared with the saved snapshot. A failed request retains the last good snapshot and retries with backoff.
 
-Accepted feed notifications are also queued to the Firestore broadcast history so the apps can show recent notifications after they are opened. Checker retains up to 100 records per app for seven days, with active admin pins protected within the same limit. History writes retry separately from feed polling; a Firestore history problem does not delay an already accepted FCM notification.
+Accepted feed notifications are also recorded in the apps' notification history so they remain available after a push is dismissed. History writes retry separately from feed polling; a history problem does not delay or resend an already accepted push.
 
 ## Choose how to run it
 
@@ -69,10 +69,10 @@ flowchart LR
         State[(".local-checker<br/>settings, snapshots, logs, recovery state")]
     end
 
-    subgraph Firestore["Firestore control plane"]
-        Mailboxes[("homelab_control/mailboxes<br/>commands and replies")]
-        PublicStatus[("checker_status/public + hosts<br/>heartbeat and feed status")]
-        Policies[("app_versions<br/>minimum supported builds")]
+    subgraph Backend["Remote services"]
+        Mailboxes[("Remote command mailboxes")]
+        PublicStatus[("Home Lab health status")]
+        Policies[("App update policies")]
     end
 
     subgraph Services["External services"]
@@ -112,7 +112,7 @@ flowchart LR
     Tray -.->|opens the local feed snapshot| State
 ```
 
-The Home Lab path runs through the bootstrap and supervisor; the optional Windows tray calls the same feed poller directly. Firestore carries commands and replies, plus the heartbeat and app-version data read by the apps.
+The Home Lab path runs through the bootstrap and supervisor; the optional Windows tray calls the same feed poller directly. The managed backend carries remote commands and replies, and shares Home Lab availability and app update policies with the apps.
 
 ### How a Checker release updates the Home Lab
 
@@ -144,8 +144,7 @@ For a bootstrap change, the temporary updater exits after replacing the launcher
 | `remote_commands.py` | Implements laptop-side remote command requests and displays replies. |
 | `checker_status.py` | Laptop CLI for remote status, settings, logs, worker control, and update requests. |
 | `checker_tray.py`, `Start Checker.cmd` | Windows tray interface and its launcher. |
-| `app_versions.py` | Validates public app releases and updates app minimum-version policies in Firestore. |
-| `firestore.status.rules`, `firebase.status.config` | Firestore rules and the Firebase CLI database configuration. |
+| `app_versions.py` | Validates public app releases and updates app minimum-version policies. |
 | `tests/` | Unit, emulator-contract, and Linux lifecycle qualification tests. |
 | `tools/` | Disposable emulator setup, release qualification, and release-gate helpers. |
 
@@ -154,7 +153,7 @@ For a bootstrap change, the temporary updater exits after replacing the launcher
 The private audit log links each `push_attempt` to `push_accepted` or
 `push_failed` by `attempt_id`. It records the trigger, topic, feed, count,
 title and body. Acceptance includes the FCM message ID and history queue
-outcome. A queued history ID identifies the intended Firestore document.
+outcome. A queued history ID identifies the intended history record.
 Manual tray tests skip history. Acceptance does not confirm phone delivery.
 
 For each changed notice, `notice_change_detected` links the same attempt to
@@ -169,33 +168,9 @@ The interval is a polling target, not a push-delivery guarantee. Delivery also d
 
 At startup, enabled feeds are quietly rebaselined before change alerts resume. If the initial fetch fails, the previous snapshot remains in place and Checker retries. Feeds are enabled by default, even if there are no app subscribers; disable a feed explicitly if it should stop being polled.
 
-## Firebase and Firestore
-
-Checker uses Firebase Cloud Messaging for notifications. In Home Lab mode, the same service identity can also publish Checker health, publish app update policies, and process private remote commands using the Firestore database named `checker-status`.
-
-The important Firestore paths are:
-
-| Path | Purpose |
-| --- | --- |
-| `checker_status/public` | App-readable combined Checker availability, feed status, last publish time (`updated_at`), and current aggregate expiry (`expires_at`). |
-| `checker_status/hosts` | Individual running Checker host records and per-host expiry. |
-| `checker_status/homelab_control` | Managed Home Lab overview and named control mailboxes. |
-| `notification_history/{noticeboardv2\|placementv2}/items` | Broadcast history for feed notifications, readable by the apps and read-only to clients. Checker, Admin Tools, and Azure write records; history is capped at 100 records per app with seven-day expiry. |
-| `app_versions/noticeboardv2` | Minimum Noticeboard app version/build policy. |
-| `app_versions/placementv2` | Minimum Placement app version/build policy. |
-| `noticeboard_devices`, `placement_devices` | App device records; these are owned by the apps and their rules. |
-
-The Home Lab overview records high-level runtime and bootstrap versions, worker start time, and recent update information. It is not the live health signal; use `checker_status/public` and host records for current availability.
-
-`checker_status/public.expires_at` is the latest expiry among currently valid Home Lab hosts. Each host expires after at least 90 seconds or three heartbeat intervals, whichever is longer. Apps can use this shared deadline instead of assuming a fixed heartbeat interval; `updated_at` remains the time the aggregate status was last published.
-
-The Home Lab uses a Firebase Admin service-account identity. Admin SDK Firestore calls are authorized through Google Cloud IAM and bypass Firestore Security Rules. The Azure outage monitor also has a separate service account with database-scoped Firestore access for broadcast history. The mobile apps use Firestore rules. The `firestore.status.rules`, `firestore.status.indexes.json`, and `firebase.status.config` files describe the Checker status database configuration; review the intended database and permissions before deploying rule changes. Do not put credentials in this repository. Remote administration uses a separate private laptop credential with access to the named mailboxes; never share or commit that key either.
-
-Status publishing and feed polling are separate functions. A temporary Firestore problem can make health or remote control unavailable while feed polling continues.
-
 ## Remote Home Lab controls
 
-The laptop CLI writes a request to the named Firestore mailbox. The managed Home Lab checks mailboxes, performs the requested action, and writes a reply containing the matching request ID. This needs no inbound network port. Only a managed Home Lab processes these control requests; the Windows tray and an unmanaged local worker do not.
+The laptop CLI writes a request to the remote command mailbox. The managed Home Lab checks for requests, performs the action, and writes a reply containing the matching request ID. This needs no inbound network port. Only a managed Home Lab processes these control requests; the Windows tray and an unmanaged local worker do not.
 
 Set the path to the private laptop status key before using the examples below:
 
@@ -208,10 +183,10 @@ On Linux or macOS, use the Python executable from your active virtual environmen
 
 ### Complete command reference
 
-The command-line tool is `checker_status.py`. Every command needs the private laptop Firebase key. `--database` is optional and defaults to `checker-status`:
+The command-line tool is `checker_status.py`. Every command needs the private laptop service key:
 
 ```powershell
-& $python .\checker_status.py --key $key [--database checker-status] --ACTION [VALUES]
+& $python .\checker_status.py --key $key --ACTION [VALUES]
 ```
 
 The examples below use the PowerShell variables set above. On other shells, use the equivalent Python executable and quote paths as needed. Use `--help` to see the parser's current usage.
@@ -317,11 +292,11 @@ The accepted modules and effects are:
 | Module | What it controls |
 | --- | --- |
 | `mailboxes` | Normal administrative status/settings/stats/log/worker mailbox handling while the service is active. The power mailbox remains the supervisor's control path. |
-| `heartbeat` | Firestore host and public availability heartbeat publishing. |
-| `app-versions` | Checks public Noticeboard/Placement releases and updates their Firestore minimum-build policies. |
+| `heartbeat` | Home Lab health publishing. |
+| `app-versions` | Checks public Noticeboard/Placement releases and updates minimum-build policies. |
 | `checker-updates` | Checks for and installs Checker releases. |
 
-Module aliases are described in the cadence table below and can also be used for `module`. A duration is valid only with `off`, from 15 seconds to 30 days; `on --for ...` is invalid. The timer begins when the supervisor applies the request. The supervisor schedules the resume and retries a failed Firestore read. If the module timer expires during master-off, its setting becomes on but remains inactive until master power resumes. Turning a module off is distinct from pausing the entire service.
+Module aliases are described in the cadence table below and can also be used for `module`. A duration is valid only with `off`, from 15 seconds to 30 days; `on --for ...` is invalid. The timer begins when the supervisor applies the request. The supervisor schedules the resume and retries failed backend reads. If the module timer expires during master-off, its setting becomes on but remains inactive until master power resumes. Turning a module off is distinct from pausing the entire service.
 
 #### Cadence: change how often background work runs
 
@@ -343,7 +318,7 @@ Cadence values are whole seconds. The supported names, aliases, defaults, and li
 | --- | --- | ---: | ---: |
 | Power mailbox while master-paused | `power-mailbox`, `power_mailbox` | 60 sec (1 min) | 15–3,600 sec (15 sec–60 min) |
 | Active administrative mailboxes | `mailboxes`, `admin-mailboxes`, `admin_mailboxes` | 15 sec | 15–3,600 sec (15 sec–60 min) |
-| Firestore heartbeat | `heartbeat` | 30 sec | 15–3,600 sec (15 sec–60 min) |
+| Health heartbeat | `heartbeat` | 30 sec | 15–3,600 sec (15 sec–60 min) |
 | App release-policy checks | `app-versions`, `app-version-checks`, `app_versions` | 300 sec (5 min) | 300–86,400 sec (5 min–24 hr) |
 | Checker self-update checks | `checker-updates`, `self-updates`, `checker_updates` | 3,600 sec (1 hr) | 300–86,400 sec (5 min–24 hr) |
 
@@ -352,16 +327,13 @@ Cadence changes are acknowledged as queued, then applied by the supervisor. Run 
 #### Other accepted options and combinations
 
 ```powershell
-# Specify another Firestore database (default: checker-status)
-& $python .\checker_status.py --key $key --database checker-status --version
-
 # Ask for usage and option descriptions
 & $python .\checker_status.py --help
 ```
 
-`--key PATH` is required for every remote command and must point to the authorized laptop service-account JSON. `--database NAME` is optional. Use `--power [status|on|off]`, `--module [NAME on|off]`, `--cadence [NAME SECONDS]`, and `--interval [DEFAULT [FEED SECONDS]...]`; omit values to query the Home Lab or read polling settings. `--for SECONDS` is accepted only with power off or module off. `--output PATH` is for `--logs recent|all`. `--feed` may be repeated, but only to change feed switches alone or alongside an interval setter. `--defaults` cannot be combined with `--feed`. These commands cannot be combined with unrelated action flags. Bare positional command forms are rejected.
+`--key PATH` is required for every remote command and must point to the authorized laptop service-account JSON. Use `--power [status|on|off]`, `--module [NAME on|off]`, `--cadence [NAME SECONDS]`, and `--interval [DEFAULT [FEED SECONDS]...]`; omit values to query the Home Lab or read polling settings. `--for SECONDS` is accepted only with power off or module off. `--output PATH` is for `--logs recent|all`. `--feed` may be repeated, but only to change feed switches alone or alongside an interval setter. `--defaults` cannot be combined with `--feed`. These commands cannot be combined with unrelated action flags. Bare positional command forms are rejected.
 
-Power, module, and cadence status requests are written to the shared `checker_status/homelab_control/mailboxes/power` document and wait for the running supervisor to reply with its applied state. They do not display laptop-side defaults as if they were live state. The request and reply IDs are visible in that document. If the document did not exist, the status query creates it as a mailbox request; the supervisor initializes and replies with its effective state. If no reply arrives, the supervisor may be stopped or Firestore may be unreachable. Configuration changes update the same shared document and return once queued; ask for status afterward to confirm application. Other status, stats, log, and settings requests use their named mailboxes and wait for a Home Lab response based on the active mailbox cadence.
+Power, module, and cadence status requests wait for the running supervisor to reply with its applied state; they do not display laptop-side defaults as live state. If no reply arrives, the supervisor may be stopped or the remote service may be unreachable. Configuration changes are queued; ask for status afterward to confirm application. Other status, stats, log, and settings requests use the same remote command channel.
 
 ## How managed Checker updates work
 
@@ -373,22 +345,11 @@ Only one rotating bootstrap backup is kept at `.local-checker/bootstrap-backup.p
 
 ## App release policies
 
-The Home Lab can inspect the public Noticeboard V2 and Placement V2 GitHub releases and publish minimum app-version policies in `app_versions`. An app release is accepted only if it is stable, its tag and tagged `pubspec.yaml` version/build agree, and it has exactly one valid APK with a GitHub SHA-256 digest. The policy advances only when the new Android build is newer than the stored minimum. The apps need public access to their release repository and APK asset.
+The Home Lab can inspect the public Noticeboard V2 and Placement V2 GitHub releases and publish minimum app-version policies. An app release is accepted only if it is stable, its tag and tagged `pubspec.yaml` version/build agree, and it has exactly one valid APK with a GitHub SHA-256 digest. The policy advances only when the new Android build is newer than the stored minimum. The apps need public access to their release repository and APK asset.
 
-## Logs and troubleshooting
+## Logs
 
-Checker writes separate worker, audit, supervisor, bootstrap, and update-helper logs under its runtime directory. Log timestamps and daily rotation labels use IST. Supervisor audit entries include power/module actions, requested cadence values, timed pause durations, and timer-expiry events; they avoid service-account keys, authorization headers, and command request payloads.
-
-| Symptom | First checks |
-| --- | --- |
-| Feed request times out or returns 403 | Confirm that the host has an IITR-approved route to Channel i. Checker retains the previous snapshot and retries. |
-| App reports Checker online but a feed is unavailable | Heartbeat indicates process status; it does not guarantee that every feed has succeeded. Check that feed’s health and logs. |
-| Test push is accepted but no notification appears | Check the Firebase project, app topic/preferences, Android notification permission, and device connectivity. FCM acceptance is not proof of display. |
-| Remote command gets no reply | Confirm the managed `run_homelab.py` service is active, Firestore is reachable, and the laptop credential can access its mailbox. |
-| Update was queued but appears incomplete | Query `--version` or `--stats`; inspect update progress and the runtime, supervisor, bootstrap, and audit logs. |
-| App does not recognize its latest release | Check the tag, tagged app version/build, APK count and digest, public download access, and the relevant `app_versions` document. |
-
-The Home Lab logs diagnostic state locally. Remote log requests package retained logs in temporary Firestore chunks; archives exceeding configured size limits fail rather than returning a partial ZIP.
+Checker records detailed activity in separate worker, audit, supervisor, bootstrap, and update logs under its runtime directory. Logs rotate daily and are retained for seven days. Audit entries include notification decisions and outcomes, feed requests, and Home Lab control actions; they do not include service-account keys or authorization headers. Retrieve logs with the `--logs recent` or `--logs all` commands shown above. Keep exported logs private because notice metadata may include personal information.
 
 ## Development and tests
 
@@ -401,9 +362,9 @@ python -m pip install -r requirements.txt
 python -m unittest discover -s tests -v
 ```
 
-Checker CI runs dependency checks, Python compilation, module import checks, and unit tests on Linux (Python 3.11 and 3.14) and Windows (Python 3.11). Linux coverage has a configured floor for core runtime modules. The release qualification matrix uses a disposable Firestore emulator and isolated lifecycle scenarios for mailboxes, rollback, worker behavior, and bootstrap handoff. Its test credentials are generated for the emulator; CI does not use production Firebase credentials, real FCM, or a live Home Lab.
+Checker CI runs dependency checks, Python compilation, module import checks, and unit tests on Linux (Python 3.11 and 3.14) and Windows (Python 3.11). Linux coverage has a configured floor for core runtime modules. The release qualification matrix uses disposable service emulators and isolated lifecycle scenarios for mailboxes, rollback, worker behavior, and bootstrap handoff. CI does not use production service credentials, send real notifications, or contact a live Home Lab.
 
-Windows skips tests that require Linux process and file-permission behavior. CI’s Linux jobs run those tests. Emulator tests also skip in a plain local unit run unless a Firestore emulator and the test environment are configured. The lifecycle scenarios additionally require Linux and a published baseline release; see `tools/local_qualification.py` and `tests/lifecycle/qualify.py` for the supported qualification setup.
+Windows skips tests that require Linux process and file-permission behavior. CI’s Linux jobs run those tests. Emulator tests also skip in a plain local unit run unless the service emulators and test environment are configured. The lifecycle scenarios additionally require Linux and a published baseline release; see `tools/local_qualification.py` and `tests/lifecycle/qualify.py` for the supported qualification setup.
 
 The workflow runs for branch pushes, pull requests targeting `main`, and manual dispatch. It does not run when a version tag is pushed; qualify the exact `main` commit before publishing a release. A separate `checks-passed` job requires the Linux, Windows, and complete release-qualification groups to succeed. The repository requires changes to `main` through a PR and the required check. A green branch run proves that commit passed; after merging, verify checks on the exact resulting `main` commit before creating a release.
 
@@ -411,7 +372,7 @@ The workflow runs for branch pushes, pull requests targeting `main`, and manual 
 
 Never commit or publish:
 
-- Firebase service-account JSON files or FCM credentials.
+- Service-account JSON files or FCM credentials.
 - `.local-checker/` runtime state and `.venv/` environments.
 - Local logs, exported log ZIP files, or generated qualification artifacts.
 
