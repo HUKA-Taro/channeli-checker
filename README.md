@@ -151,6 +151,18 @@ For a bootstrap change, the temporary updater exits after replacing the launcher
 
 ## Polling and notifications
 
+The private audit log links each `push_attempt` to `push_accepted` or
+`push_failed` by `attempt_id`. It records the trigger, topic, feed, count,
+title and body. Acceptance includes the FCM message ID and history queue
+outcome. A queued history ID identifies the intended Firestore document.
+Manual tray tests skip history. Acceptance does not confirm phone delivery.
+
+For each changed notice, `notice_change_detected` links the same attempt to
+the notice ID, abbreviated title, timestamps and reported uploader ID and
+name when present. New means absent from the previous page-one snapshot.
+An update means the returned record changed. The uploader may differ from
+the editor. Keep log exports private because they include personal data.
+
 The shared polling interval defaults to **5 seconds**. Each feed can use that default or have its own interval from **1 to 1,800 seconds** (30 minutes). Feeds are fetched independently when due, one at a time; a slow response can make a cycle take longer than its interval target. Each request has a timeout, and a failed feed backs off without discarding its last good snapshot or stopping the other feeds.
 
 The interval is a polling target, not a push-delivery guarantee. Delivery also depends on Channel i reachability, request response time, retry delay, FCM acceptance, Android notification permission, and each app’s notification settings. An accepted FCM request does not guarantee that Android displayed a notification.

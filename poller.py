@@ -1,7 +1,7 @@
 import time
 import threading
 from pathlib import Path
-from runtime_control import RUNTIME, enabled, feed_interval, log_operation_error, metric, settings
+from runtime_control import RUNTIME, audit_event, enabled, feed_interval, log_operation_error, metric, settings
 
 import hashlib
 import json
@@ -290,7 +290,7 @@ class NotificationHistoryOutbox:
             log_operation_error("queue accepted notification history", error, feed=feed)
             return False
         self.wake.set()
-        return True
+        return row["id"]
 
     def _finish(self, item_id):
         with self.lock:
@@ -319,8 +319,10 @@ class NotificationHistoryOutbox:
                 return
             if item is not None:
                 try:
+                    audit_event("history_write_attempt", history_id=item["id"], app=item["app_id"])
                     _write_broadcast_history(self.client, item)
                     self._finish(item["id"])
+                    audit_event("history_write_completed", history_id=item["id"], app=item["app_id"])
                     failures = 0
                     continue
                 except Exception as error:
@@ -376,7 +378,37 @@ def record_broadcast_history(title, body, feed):
     return outbox.enqueue(title, body, feed)
 
 
-def send_push(topic, title, body, data, feed=None):
+def send_push(topic, title, body, data, feed=None, *, attempt_id=None):
+    """Correlate the decision, FCM response and durable history without logging credentials."""
+    attempt_id = attempt_id or uuid4().hex
+    reason = {
+        "test": "manual_tray_test",
+        "notice_update": "notice_page_one_changed",
+        "placement_result_update": "company_index_changed",
+    }.get(data.get("type"), "unknown")
+    audit_event("push_attempt", attempt_id=attempt_id, reason=reason, topic=topic,
+                feed=feed, count=data.get("count"), title=title, body=body)
+    try:
+        message_id = _submit_push(topic, title, body, data)
+    except Exception as error:
+        audit_event("push_failed", attempt_id=attempt_id, error_type=type(error).__name__)
+        log_operation_error("send FCM feed notification", error, topic=topic,
+                            data_type=data.get("type"))
+        raise
+    history_id = None
+    if feed is not None:
+        try:
+            history_id = record_broadcast_history(title, body, feed)
+        except Exception as error:
+            # A local history failure must never trigger a second FCM send.
+            log_operation_error("queue accepted notification history", error, feed=feed)
+    audit_event("push_accepted", attempt_id=attempt_id, message_id=message_id,
+                history_id=history_id or None,
+                history="skipped" if feed is None else "queued" if history_id else "queue_failed")
+    return message_id
+
+
+def _submit_push(topic, title, body, data):
     try:
         firebase_admin.get_app()
     except ValueError:
@@ -393,15 +425,7 @@ def send_push(topic, title, body, data, feed=None):
             ),
         ),
     )
-    try:
-        message_id = messaging.send(message)
-    except Exception as error:
-        log_operation_error("send FCM feed notification", error, topic=topic,
-                            data_type=data.get("type"))
-        raise
-    if feed is not None:
-        record_broadcast_history(title, body, feed)
-    return message_id
+    return messaging.send(message)
 
 
 def season_year():
@@ -440,6 +464,42 @@ def notices_diff(old, payload):
         if previous is None or previous.get("hash") != digest:
             changes.append(item)
     return new, changes
+
+
+def _notice_log_value(value, limit):
+    """Keep notice metadata bounded and safe for a single structured log line."""
+    if value is None or isinstance(value, bool):
+        return None
+    if not isinstance(value, (str, int)):
+        return None
+    return str(value).replace("\r", " ").replace("\n", " ")[:limit]
+
+
+def log_notice_changes(changes, old_records, attempt_id=None):
+    """Log minimal attribution metadata for each newly detected notice change."""
+    for item in changes:
+        notice_id = _notice_log_value(item.get("id"), 64)
+        if not notice_id:
+            continue
+        uploader = item.get("uploader")
+        uploader = uploader if isinstance(uploader, dict) else {}
+        banner = item.get("banner")
+        banner = banner if isinstance(banner, dict) else {}
+        event = {
+            "attempt_id": attempt_id,
+            "change": "updated" if notice_id in old_records else "new",
+            "notice_id": notice_id,
+            "title": _notice_log_value(item.get("title"), 200),
+            "datetime_created": _notice_log_value(item.get("datetimeCreated"), 64),
+            "datetime_modified": _notice_log_value(item.get("datetimeModified"), 64),
+            "uploader_id": _notice_log_value(uploader.get("id"), 64),
+            "uploader_name": _notice_log_value(uploader.get("fullName"), 120),
+            "banner_id": _notice_log_value(banner.get("id"), 64),
+            "banner_name": _notice_log_value(banner.get("name"), 200),
+            "is_draft": item.get("isDraft") if isinstance(item.get("isDraft"), bool) else None,
+            "is_edited": item.get("isEdited") if isinstance(item.get("isEdited"), bool) else None,
+        }
+        audit_event("notice_change_detected", **event)
 
 
 def result_diff(old, payload, view):
@@ -530,6 +590,7 @@ def seconds_until_next_poll(blob, *, baseline_feeds=()):
 
     for name, feed in feeds().items():
         if not enabled(name):
+            audit_event("feed_skipped", feed=name, reason="disabled")
             continue
         saved = saved_feeds.get(name, {})
         retry_value = saved.get("retry_until")
@@ -589,21 +650,28 @@ def poll_feeds(blob, *, baseline_feeds=()):
         retry_until = parse_time(retry_value)
         retry_pending = isinstance(retry_value, str) and retry_until > datetime.min.replace(tzinfo=timezone.utc)
         if retry_until > current_time:
+            audit_event("feed_skipped", feed=name, reason="retry_backoff",
+                        retry_until=retry_until.isoformat())
             continue
         if not force_baseline and not url_changed and not retry_pending:
             last_success = parse_time(saved.get("checked_at"))
             if (saved.get("checked_at") and
                     current_time < last_success + timedelta(seconds=feed_interval(name))):
+                audit_event("feed_skipped", feed=name, reason="interval_not_due")
                 continue
         headers = {"User-Agent": "ChanneliNoticeResultChecker/1.0"}
         if saved.get("etag") and not url_changed and not force_baseline:
             headers["If-None-Match"] = saved["etag"]
         try:
             metric(name, "poll_attempts")
+            audit_event("feed_request_started", feed=name, url=feed["url"],
+                        conditional="If-None-Match" in headers, baseline=force_baseline)
             response = requests.get(feed["url"], headers=headers, timeout=REQUEST_TIMEOUT)
             elapsed = time.monotonic() - started
             metric(name, "request_seconds", elapsed, last_request_ms=round(elapsed * 1000))
             logging.info("Feed %s HTTP %s in %.2fs", name, response.status_code, elapsed)
+            audit_event("feed_response_received", feed=name, status=response.status_code,
+                        elapsed_ms=round(elapsed * 1000))
             if response.status_code == 304:
                 if force_baseline:
                     raise ValueError("Received 304 while refreshing a startup baseline")
@@ -634,20 +702,28 @@ def poll_feeds(blob, *, baseline_feeds=()):
             if feed["kind"] == "notice":
                 # Preserve the existing page-one notice behavior and wording.
                 records, changes = notices_diff(old, payload)
+                audit_event("feed_comparison", feed=name, records=len(records),
+                            changed=len(changes), baseline=quiet_baseline)
                 if changes and not quiet_baseline:
+                    attempt_id = uuid4().hex
+                    log_notice_changes(changes, old, attempt_id)
                     titles = [str(item.get("title") or "Notice") for item in changes[:3]]
                     body = titles[0] if len(changes) == 1 else f"{len(changes)} new/updated notices: " + "; ".join(titles)
                     metric(name, "changes_detected", len(changes))
                     metric(name, "push_attempts")
                     push_pending = True
                     send_push(feed["topic"], "Noticeboard update", body[:500],
-                              {"type": "notice_update", "count": len(changes)}, feed=name)
+                              {"type": "notice_update", "count": len(changes)}, feed=name,
+                              attempt_id=attempt_id)
                     metric(name, "pushes_accepted")
                     push_pending = False
                     last_push = now().isoformat()
             else:
                 records, changes, removed = result_diff(old, payload, feed["view"])
                 total_changes = len(changes) + len(removed)
+                audit_event("feed_comparison", feed=name, records=len(records),
+                            changed=len(changes), removed=len(removed), baseline=quiet_baseline,
+                            changes=changes, removals=removed)
                 if total_changes and not quiet_baseline:
                     label = f"{feed['season'].title()} {feed['view']} results"
                     body = change_notification_body(label, changes, removed)
@@ -692,4 +768,5 @@ def poll_feeds(blob, *, baseline_feeds=()):
                                 retry_in_seconds=delay)
 
     blob.upload_blob(json.dumps(state, separators=(",", ":")), overwrite=True)
+    audit_event("feed_snapshot_saved", feeds=sorted(state["feeds"]))
     return baselined

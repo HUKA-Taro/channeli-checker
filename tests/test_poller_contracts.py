@@ -120,6 +120,26 @@ class PollerContractTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 poller.send_push("topic", "Title", "Body", {}, feed="notices")
         history.assert_not_called()
+        self.assertEqual(self.audit.call_args.args, ("push_failed",))
+        self.assertEqual(self.audit.call_args.kwargs["error_type"], "RuntimeError")
+
+    def test_manual_test_has_distinct_audit_reason_and_no_history(self):
+        with patch.object(poller, "_submit_push", return_value="accepted"), \
+                patch.object(poller, "record_broadcast_history") as history:
+            poller.send_push(poller.NOTICE_TOPIC, "Test", "Example", {"type": "test"})
+        history.assert_not_called()
+        attempt, accepted = self.audit.call_args_list
+        self.assertEqual(attempt.kwargs["reason"], "manual_tray_test")
+        self.assertEqual(accepted.kwargs["history"], "skipped")
+
+    def test_failed_history_queue_does_not_turn_acceptance_into_send_failure(self):
+        with patch.object(poller, "_submit_push", return_value="accepted") as send, \
+                patch.object(poller, "record_broadcast_history", side_effect=OSError("offline")):
+            result = poller.send_push(poller.NOTICE_TOPIC, "Title", "test",
+                                      {"type": "notice_update"}, feed="notices")
+        send.assert_called_once()
+        self.assertEqual(result, "accepted")
+        self.assertEqual(self.audit.call_args.kwargs["history"], "queue_failed")
 
     def test_history_retention_keeps_live_pins_and_caps_recent_records(self):
         current = datetime(2026, 12, 12, tzinfo=timezone.utc)
@@ -205,7 +225,75 @@ class PollerContractTests(unittest.TestCase):
                 return payload
         return Response()
 
+    def test_notice_change_log_includes_uploader_without_logging_notice_body(self):
+        notice = {
+            "id": 123,
+            "title": "Test\nnotice",
+            "datetimeCreated": "2026-12-17T05:50:00Z",
+            "datetimeModified": "2026-12-17T05:51:00Z",
+            "uploader": {"id": 456, "fullName": "Notice Uploader"},
+            "content": "private or lengthy notice content is not logged",
+        }
+
+        poller.log_notice_changes([notice], {})
+        self.audit.assert_called_once()
+        self.assertEqual(self.audit.call_args.args, ("notice_change_detected",))
+        record = self.audit.call_args.kwargs
+        self.assertEqual(record["change"], "new")
+        self.assertEqual(record["notice_id"], "123")
+        self.assertEqual(record["title"], "Test notice")
+        self.assertEqual(record["uploader_id"], "456")
+        self.assertEqual(record["uploader_name"], "Notice Uploader")
+        self.assertNotIn("content", record)
+        self.assertNotIn("private or lengthy", str(record))
+
+    def test_notice_change_log_marks_existing_notice_as_updated(self):
+        notice = {"id": "notice-1", "title": "Updated", "uploader": {}}
+
+        poller.log_notice_changes([notice], {"notice-1": {"hash": "old"}})
+        record = self.audit.call_args.kwargs
+        self.assertEqual(record["change"], "updated")
+        self.assertIsNone(record["uploader_id"])
+        self.assertIsNone(record["uploader_name"])
+
+    def test_poll_logs_uploader_for_a_notice_change(self):
+        feed = poller.feeds()["notices"]
+        blob = Snapshot()
+        baseline = {"results": [{"id": 1, "title": "Existing"}]}
+        updated = {"results": [{
+            "id": 1,
+            "title": "III",
+            "datetimeCreated": "2026-12-17T05:50:00Z",
+            "datetimeModified": "2026-12-17T05:51:00Z",
+            "uploader": {"id": 456, "fullName": "Notice Uploader"},
+        }]}
+        with patch.object(poller, "feeds", return_value={"notices": feed}), \
+                patch.object(poller.requests, "get", side_effect=[
+                    self.response(baseline), self.response(updated),
+                ]), patch.object(poller, "_submit_push", return_value="accepted"), \
+                patch.object(poller, "record_broadcast_history", return_value="doc-id"):
+            poller.poll_feeds(blob)
+            self.assertFalse(any(c.args[0] == "notice_change_detected"
+                                 for c in self.audit.call_args_list))
+            self.audit.reset_mock()
+            poller.poll_feeds(blob)
+
+        events = [c for c in self.audit.call_args_list
+                  if c.args[0] in {"notice_change_detected", "push_attempt", "push_accepted"}]
+        self.assertEqual([c.args[0] for c in events],
+                         ["notice_change_detected", "push_attempt", "push_accepted"])
+        self.assertEqual(len({c.kwargs["attempt_id"] for c in events}), 1)
+        self.assertEqual(events[1].kwargs["body"], "III")
+        self.assertEqual(events[2].kwargs["history_id"], "doc-id")
+        record = events[0].kwargs
+        self.assertEqual(record["change"], "updated")
+        self.assertEqual(record["notice_id"], "1")
+        self.assertEqual(record["uploader_name"], "Notice Uploader")
+
     def setUp(self):
+        audit = patch.object(poller, "audit_event")
+        self.audit = audit.start()
+        self.addCleanup(audit.stop)
         for name, replacement in (
             ("metric", lambda *a, **k: None),
             ("enabled", lambda name: True),
